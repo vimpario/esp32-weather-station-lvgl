@@ -14,6 +14,8 @@ ROOT = pathlib.Path(sys.argv[1])
 SIM = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else None
 
 SRC = (ROOT / "src" / "main.cpp").read_text(encoding="utf-8")
+BACKEND = (ROOT / "include" / "display_backend.h").read_text(encoding="utf-8")
+PANEL = (ROOT / "src" / "display_panel.cpp").read_text(encoding="utf-8")
 HTML = (ROOT / "web" / "index.html").read_text(encoding="utf-8")
 INI = (ROOT / "platformio.ini").read_text(encoding="utf-8")
 CORE = (ROOT / "include" / "weather_core.h").read_text(encoding="utf-8")
@@ -214,11 +216,36 @@ renderers = strip_comments(between(display, "void renderNumeric(", "void logDisp
 for threshold in ["kTempColdBelowC", "kTempHotAboveC", "kHumidityLowBelowPct",
                   "kHumidityHighAbovePct", "kPressureLowBelowHpa", "kPressureHighAboveHpa"]:
     check(f"renderers do not recompute {threshold}", threshold not in renderers)
-check("NONE / ILI9341 macros exist",
-      "#define DISPLAY_BACKEND_NONE 0" in SRC and "#define DISPLAY_BACKEND_ILI9341 1" in SRC)
-check("default backend is NONE", "#define DISPLAY_BACKEND DISPLAY_BACKEND_NONE" in SRC)
-check("ILI9341 reserved with a compile-time stop",
-      "DISPLAY_BACKEND_ILI9341 is not implemented yet" in SRC)
+check("NONE / ILI9341 macros live in the shared selector header",
+      "#define DISPLAY_BACKEND_NONE 0" in BACKEND and "#define DISPLAY_BACKEND_ILI9341 1" in BACKEND)
+check("default backend is NONE and the headless env pins it",
+      "#define DISPLAY_BACKEND DISPLAY_BACKEND_NONE" in BACKEND and
+      re.search(r"\[env:nodemcu-32s\][\s\S]*?-DDISPLAY_BACKEND=0", INI) is not None)
+check("ILI9341 backend is implemented behind its own environment",
+      (ROOT / "src" / "display_panel.cpp").exists() and
+      re.search(r"\[env:nodemcu-32s-ili9341\][\s\S]*?-DDISPLAY_BACKEND=1", INI) is not None and
+      "DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341" in PANEL and
+      "#error" not in PANEL)
+check("panel renders the SHARED LVGL UI (no second interface)",
+      '#include "lvgl_ui.h"' in PANEL and "ws_ui::ui_build" in PANEL and
+      "ws_ui::ui_update(" in PANEL and "ws_ui::ui_update_history" in PANEL)
+check("panel module never touches sensors, Wi-Fi or HTTP",
+      all(token not in strip_comments(PANEL) for token in
+          ["Adafruit_BMP280", "DHTesp", "WiFi.", "WebServer", "Wire."]))
+check("panel pins match the iteration wiring",
+      all(f"-DTFT_{pin}={gpio}" in INI for pin, gpio in
+          [("SCLK", 18), ("MOSI", 23), ("MISO", 19), ("CS", 27), ("DC", 26), ("RST", 25)]))
+check("panel env is the only one with LVGL/TFT_eSPI and the 3 MB app partition",
+      re.search(r"\[env:nodemcu-32s-ili9341\][\s\S]*?lvgl/lvgl@9\.5\.0", INI) is not None and
+      re.search(r"\[env:nodemcu-32s-ili9341\][\s\S]*?TFT_eSPI@2\.5\.43", INI) is not None and
+      re.search(r"\[env:nodemcu-32s-ili9341\][\s\S]*?huge_app\.csv", INI) is not None and
+      "huge_app" not in INI.split("[env:nodemcu-32s-ili9341]")[0])
+headless_env = re.search(r"\[env:nodemcu-32s\]\r?\n(.*?)(?=\r?\n\[|\Z)", INI, re.S)
+headless_body = "\n".join(line for line in (headless_env.group(1) if headless_env else "").splitlines()
+                          if not line.strip().startswith(";"))
+check("headless env has no LVGL/TFT dependency and no panel GPIO",
+      headless_env is not None and
+      all(token not in headless_body for token in ["lvgl", "TFT_", "huge_app"]))
 check("backend exposes the paint primitives",
       all(p in display for p in ["void drawCard(", "void drawIcon(", "void drawText(",
                                  "void drawTrack(", "void drawGauge("]))
@@ -232,7 +259,9 @@ check("display refresh decoupled from sensors and HTTP",
 check("headless self-test covers every mode and every profile",
       "displayModeAt(m)" in display and "kDisplayModeCount" in display and
       "layoutFitsScreen(" in display)
-check("no panel GPIO / no TFT library referenced", "TFT_" not in SRC and "SPI.begin" not in SRC)
+check("main.cpp keeps the panel behind the compile-time switch",
+      "#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341" in SRC and
+      "display_panel::renderFrame" in SRC)
 
 # --------------------------------------------------------- frozen contracts
 api_keys = re.findall(r'jsonAppend\(writer, ",?\\"([a-z0-9_]+)\\":', SRC)

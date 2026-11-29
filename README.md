@@ -9,7 +9,8 @@
 
 | Что | Статус | Чем проверено |
 |---|---|---|
-| Прошивка | стабильна | `pio run -t clean && pio run` → SUCCESS, 0 warnings, RAM 14.1 %, Flash 72.9 % (955 049 B) |
+| Прошивка (headless) | стабильна | `pio run -e nodemcu-32s` → SUCCESS, 0 warnings, RAM 14.1 %, Flash 72.9 % (955 045 B) |
+| Прошивка (ILI9341) | собрана, физическая проверка MANUAL REQUIRED | `pio run -e nodemcu-32s-ili9341` → SUCCESS, 0 warnings, RAM 28.5 %, Flash 43.6 % от 3 MB (1 372 445 B) |
 | HTTP API v1 | стабилен | `curl http://192.168.1.111/api/weather` → 9/9 полей, BMP280/DHT11 valid |
 | Web UI (реальная плата) | стабилен | `node web/tests/device_qa.js` — язык, 5 режимов, история, realtime ≥ 5 мин, 7 разрешений |
 | Web UI (локальный мок) | стабилен | `node web/tests/ui_test.js` (124 проверки) |
@@ -17,13 +18,17 @@
 | Локализация RU/EN | стабильна | общий каталог ключей (Web + LVGL), кириллические шрифты LVGL |
 | Golden 320×240 | стабильна | `golden.cmd` → 12/12 кадров, точное сравнение (tolerance 0, changed 0, max_delta 0) |
 | Golden 3 разрешения | стабильна | 15/15 кадров (320×240 / 480×320 / 800×480 × 5 режимов) |
-| Git | синхронизирован | firmware и simulator: `main == origin/main`, рабочее дерево clean |
+| Физический ILI9341 | подключён, readback подтверждён, визуальная проверка **MANUAL REQUIRED** | `verify` → 5/5 разных хешей режимов, RU≠EN, селектор≠dashboard; `paint`/`probe` читают записанное со стекла точно |
+| Git | commit + checkpoint tag локально; push ожидает подтверждения физической проверки | см. раздел 17 и §15 |
 
 **Команды проверки** (все выполняются из соответствующих каталогов):
 
 ```powershell
 # прошивка
-pio run -t clean; pio run; pio run -t upload --upload-port COM3
+pio run -e nodemcu-32s -t clean; pio run -e nodemcu-32s     # headless (default)
+pio run -e nodemcu-32s-ili9341                              # физическая панель
+pio run -e nodemcu-32s-ili9341 -t upload --upload-port COM3
+pio device monitor -b 115200
 
 # Web: реальная плата (нужен доступ в LAN к 192.168.1.111)
 node web/tests/device_qa.js --realtime-minutes 5
@@ -512,27 +517,124 @@ golden.cmd tolerance 2  # допуск 2/255 на канал (по умолча�
 кадров `3 разрешения × 5 режимов` (`--compare-dir`) для проверки геометрии на
 480×320 и 800×480.
 
-## 17. Следующий этап: ILI9341 hardware backend
+## 17. Физический ILI9341 backend (итерация 10)
 
-**NEXT STAGE: ILI9341 hardware backend.**
+**Модуль:** 2.4" TFT SPI 240×320, контроллер ILI9341, интерфейс SPI 4-wire.
+Физическая панель **подключена**; программная проверка readback пройдена,
+визуальная проверка — MANUAL REQUIRED (см. конец раздела).
 
-Физической панели ILI9341 сейчас **нет** — драйвер не написан, GPIO для неё не
-выбраны и не будут выбраны до появления платы.
+### Распиновка (эта итерация; датчики не менялись)
 
-Что потребуется сообщить после покупки, прежде чем начинать backend:
+| Сигнал | GPIO | | Сигнал | GPIO |
+|---|---:|---|---|---:|
+| TFT SCK | 18 | | TFT DC | 26 |
+| TFT MOSI/SDI | 23 | | TFT RESET | 25 |
+| TFT MISO/SDO | 19 | | TFT LED | 3.3 V |
+| TFT CS | 27 | | TFT VCC/GND | 3.3 V / GND |
 
-* точный модуль (маркировка платы);
-* интерфейс (SPI 4-wire / SPI 3-wire / параллельный 8080);
-* распайка/breakout (распиновка модуля, наличие регулятора и level shifter);
-* наличие тачскрина (XPT2046 / FT6236 / нет);
-* разрешение (240×320 или 320×480);
-* контроллер (ILI9341, совместимый, клон);
-* вывод подсветки (BL/LED) и его полярность/ШИМ;
-* вывод сброса (RESET/RST);
-* распайка CS / DC / MOSI / MISO / SCLK.
+Не подключены и не инициализируются (в этой итерации): T_IRQ, T_DO, T_DIN,
+T_CS, T_CLK, SD_SCK, SD_MISO, SD_MOSI, SD_CS. Тачскрин/SD — отдельная задача.
+Датчики по-прежнему: BMP280 SDA=GPIO21, SCL=GPIO22 адрес 0x76; DHT11 DATA=GPIO4.
 
-Только после этих данных выбираются свободные GPIO и добавляется backend
-(`DISPLAY_BACKEND`), при этом общий UI (`include/weather_core.h`,
-`include/lvgl_ui.h`, i18n и golden-регрессия 320×240) переиспользуется как есть:
-LVGL-слой уже отделён от источника данных, а PC-симулятор остаётся референсным
-рендерером для сравнения с панелью.
+### Архитектура
+
+`WeatherModel → PresentationModel → DisplayMode → DisplayRenderer → DisplayBackend`
+
+* `src/display_panel.cpp` — backend: SPI, инициализация ILI9341, ориентация,
+  LVGL display + flush callback, кольцевой буфер истории панели, серийная
+  консоль. Он **не** читает датчики и не знает про Wi-Fi/HTTP/WebServer.
+* Рендерер — общий `include/lvgl_ui.h` (тот же, что у PC-симулятора): те же
+  виджеты, шрифты `lib/ws_fonts`, локализация RU/EN, тема Liquid Glass. Второго
+  интерфейса для панели нет.
+* `src/main.cpp` остаётся владельцем датчиков/Wi-Fi/HTTP и передаёт панели
+  `PresentationModel` + `StatusView`.
+
+### Сборка
+
+| env | назначение | flash | RAM |
+|---|---|---|---|
+| `nodemcu-32s` (default, `DISPLAY_BACKEND=0`) | станция без панели, без LVGL | 955 045 B (72.9 %) | 46 152 B (14.1 %) |
+| `nodemcu-32s-ili9341` (`DISPLAY_BACKEND=1`) | физическая панель, LVGL 9.5 + TFT_eSPI 2.5.43 | 1 372 445 B (43.6 % от 3 MB) | 93 380 B (28.5 %) |
+
+Панельная сборка использует `huge_app.csv` (3 MB app), потому что LVGL +
+шрифты не помещаются в 1.31 MB default-раздела; headless-сборка разделы не меняет.
+
+```powershell
+pio run -e nodemcu-32s-ili9341                    # сборка панели
+pio run -e nodemcu-32s-ili9341 -t upload          # прошивка
+pio device monitor -b 115200                      # монитор
+pio run -e nodemcu-32s -t upload                  # откат на headless
+```
+
+TFT_eSPI конфигурируется **только** через `build_flags` (`USER_SETUP_LOADED`),
+файлы библиотеки не правятся. Частота SPI 40 MHz (`-DSPI_FREQUENCY`), при
+длинных проводах снизить до 27 MHz.
+
+### Отображение
+
+* Ориентация: `setRotation(1)` → логические 320×240 landscape, ровно та
+  геометрия, под которую сделан UI (`kGeometry320x240`).
+* Буфер: **частичный**, 320×40 пикселей RGB565 = 25 600 B (полный кадр был бы
+  150 KiB и не помещается вместе с heap Wi-Fi/WebServer).
+* Обновление: `lv_timer_handler()` каждый цикл `loop()`, кадр модели — раз в
+  секунду (`kPanelUpdateMs`), независимо от датчиков (5 с) и HTTP.
+* Экран выбора языка RU/EN показывается при каждом старте (3 с), затем панель
+  переходит на dashboard с локалью по умолчанию `-DUI_DEFAULT_LOCALE`
+  (1 = RU, 0 = EN). На модуле нет тачскрина/кнопок, поэтому выбор языка на панели
+  делается **серийной консолью**; это единственная доступная ветка ввода.
+
+### Серийная консоль панели (USB, 115200)
+
+```
+mode numeric|horizontal|bars|gauges|history   переключить режим
+lang ru|en                                    переключить язык
+screen lang|dashboard                         показать селектор/дашборд
+hist clear                                    очистить буфер истории
+probe                                         ID + readback пикселя через LVGL
+paint                                         послойная диагностика SPI/LVGL
+orient                                        тест-паттерн + readback
+dump                                          сетка пикселей со стекла
+verify                                        хеши 5 режимов + RU/EN + селектор
+stats                                         кадры, пиксели, fps, heap
+```
+
+### Что уже подтверждено программно
+
+* `paint`: прямой `fillRect` (red 0xF800 / green 0x07E0 / blue 0x001F) и прямой
+  `pushColors` читаются обратно **точно** — SPI, байтовый порядок и GRAM панели
+  исправны.
+* `probe`/`orient`: запись через LVGL и чтение со стекла совпадают (readback
+  подтверждает контроллер); RDID4 (0x04) у этого модуля молчит — это нормально
+  для части клонов, поэтому подтверждение идёт через GRAM readback.
+* `verify`: 5 режимов дают 5 разных хешей стекла, RU≠EN, экран выбора языка
+  отличается от dashboard — то есть панель реально перерисовывается.
+* Прошивка панели при этом продолжает отдавать Web UI и API v1.
+
+### MANUAL REQUIRED (без этого физический PASS не заявляется)
+
+1. Визуально: текст не зеркальный, не перевёрнут, русские буквы читаемы.
+2. Все 5 режимов и переключение языка выглядят как в PC-симуляторе.
+3. Рамка/края: нет обрезанных краёв и наложений.
+4. 10 минут работы: нет мерцаний/артефактов, нет watchdog-reset.
+
+### Если панель не отвечает / COM-порт занят
+
+`PermissionError(13)` на COM3 после аварийного завершения программы означает,
+что дескриптор FTDI не освобождён: **отключить и снова подключить USB-кабель**
+(или перезагрузить ПК). После переподключения прошивка снова доступна:
+
+```powershell
+pio run -e nodemcu-32s-ili9341 -t upload --upload-port COM3
+```
+
+Если панель не отвечает на SPI, станция не падает: печатается
+`[ERROR][DISPLAY] ... station continues headless`, Web UI, API и датчики
+работают как раньше.
+
+## 18. Следующий этап: тачскрин и SD (опционально)
+
+**NEXT STAGE: touch + SD card (optional), then other panels.**
+
+Физическая панель ILI9341 уже подключена и работает как backend. Следующие
+возможные шаги — тачскрин XPT2046 (T_IRQ/T_DO/T_DIN/T_CS/T_CLK) и SD-карта
+(SD_SCK/SD_MISO/SD_MOSI/SD_CS): они **не** подключены, GPIO для них не выбраны.

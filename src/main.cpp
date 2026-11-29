@@ -71,6 +71,16 @@
 // the layout engine. The very same header is compiled by the PC simulator.
 #include "weather_core.h"
 
+// Display backend selection (0 = headless, 1 = physical ILI9341 panel).
+#include "display_backend.h"
+
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+// Physical panel backend: SPI + ILI9341 + LVGL display driver + the shared UI.
+// It owns no station logic; main.cpp hands it the PresentationModel and the
+// StatusView and it paints.
+#include "display_panel.h"
+#endif
+
 #ifndef WIFI_SSID
 #error "include/secrets.h must define WIFI_SSID."
 #endif
@@ -90,6 +100,10 @@ namespace Pins {
 constexpr uint8_t kI2cSda = 21;    // BMP280 SDA
 constexpr uint8_t kI2cScl = 22;    // BMP280 SCL
 constexpr uint8_t kDht11Data = 4;  // DHT11 OUT
+/* Physical ILI9341 (iteration 10) — configured in platformio.ini build flags and
+ * owned by src/display_panel.cpp. Listed here only as documentation:
+ *   SCK=18 MOSI=23 MISO=19 CS=27 DC=26 RST=25, LED=3.3V.
+ * None of them overlaps the sensor bus above. */
 }  // namespace Pins
 
 // ---------------------------------------------------------------------------
@@ -112,6 +126,9 @@ constexpr uint32_t kHttpSelfTestTimeoutMs = 700;  // end-to-end check of the lis
 // Display refresh cadence for the (optional) panel / headless renderer. It is
 // independent of the sensor schedule and of the Web UI polling.
 constexpr uint32_t kDisplayUpdateMs = 5000;
+// A physical panel is cheap to refresh and looks alive: 1 Hz is enough for text
+// and keeps the SPI budget far below the sensor/HTTP schedule.
+constexpr uint32_t kPanelUpdateMs = 1000;
 }  // namespace Config
 
 // ---------------------------------------------------------------------------
@@ -265,39 +282,35 @@ WeatherModel weatherModel() {
 //   WeatherModel -> PresentationModel -> DisplayMode -> DisplayRenderer
 //                                                          -> DisplayBackend
 //
-//   DisplayRenderer : layout + draw primitives only. It never touches Wire,
+//   DisplayRenderer : layout + draw decisions only. It never touches Wire,
 //                     Adafruit_BMP280, DHTesp, WiFi or WebServer, never calls
 //                     the API and never re-derives thresholds — it uses the
 //                     role/state/fraction/range/unit/icon already computed in
 //                     PresentationModel.
-//   DisplayBackend  : the only place that knows how to paint. NONE = no-op that
-//                     counts primitives so the whole chain stays testable;
-//                     ILI9341 will be another implementation of the same calls.
-//
-// ILI9341 IS DELIBERATELY NOT IMPLEMENTED YET: the concrete module (breakout
-// wiring, SPI pins, rotation, backlight) is unknown, and guessing GPIO from the
-// controller name alone is unsafe. See README section 12 for the exact steps.
+//   DisplayBackend  : the only place that knows how to paint.
+//                     NONE    = no-op that counts primitives (headless self-test);
+//                     ILI9341 = src/display_panel.cpp: TFT_eSPI + LVGL display
+//                               driver that renders the SAME shared UI
+//                               (include/lvgl_ui.h) the PC simulator renders.
+//                     There is no panel-specific UI: the same widgets, the same
+//                     fonts, the same localization.
 // ===========================================================================
 
-// ---- backend selection (compile-time; NONE is the shipped default) --------
-#define DISPLAY_BACKEND_NONE 0
-#define DISPLAY_BACKEND_ILI9341 1
-
-#ifndef DISPLAY_BACKEND
-#define DISPLAY_BACKEND DISPLAY_BACKEND_NONE
-#endif
-
-#if DISPLAY_BACKEND != DISPLAY_BACKEND_NONE && DISPLAY_BACKEND != DISPLAY_BACKEND_ILI9341
-#error "Unknown DISPLAY_BACKEND value (expected DISPLAY_BACKEND_NONE or DISPLAY_BACKEND_ILI9341)."
-#endif
-
+// Backend selection lives in include/display_backend.h (shared with the panel
+// module). DISPLAY_BACKEND=0 keeps the headless release build dependency-free.
 #if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
-#error "DISPLAY_BACKEND_ILI9341 is not implemented yet: add the panel driver (SPI + rotation + backlight for the actual module), an LVGL display driver with a flush callback, lib_deps += lvgl/lvgl and the module's GPIO map. See README section 12."
+// Set once the panel answered on SPI at boot; if it did not, the station keeps
+// running with the headless renderer instead of failing.
+bool g_display_panel_attached = false;
 #endif
 
-constexpr bool kDisplayPanelAttached = (DISPLAY_BACKEND != DISPLAY_BACKEND_NONE);
-
-const char* displayBackendName() { return kDisplayPanelAttached ? "ILI9341" : "NONE"; }
+const char* displayBackendName() {
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+  return g_display_panel_attached ? "ILI9341" : "NONE (panel not detected)";
+#else
+  return "NONE";
+#endif
+}
 
 // ---- display mode is APPLICATION state, not Web/panel state ---------------
 DisplayMode g_display_mode = DisplayMode::kNumeric;
@@ -502,28 +515,61 @@ bool displaySelfTest(const PresentationModel& model) {
 
 void displayBegin() {
   const DisplayGeometry geometry = displayGeometry();
+  const PresentationModel boot_model = buildPresentationModel(weatherModel());
   Serial.printf("[DISPLAY] backend=%s\n", displayBackendName());
+
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+  /* Physical panel: SPI + ILI9341 + LVGL display driver + the shared UI.
+     The pins below are the ones TFT_eSPI actually compiled in (build flags in
+     platformio.ini); printing them catches a silently ignored configuration. */
+  Serial.printf(
+      "[DISPLAY] ILI9341 pins: SCLK=%d MOSI=%d MISO=%d CS=%d DC=%d RST=%d (panel %dx%d "
+      "portrait, rotation 1 -> 320x240 landscape)\n",
+      TFT_SCLK, TFT_MOSI, TFT_MISO, TFT_CS, TFT_DC, TFT_RST, TFT_WIDTH, TFT_HEIGHT);
+  g_display_panel_attached = display_panel::begin();
+  if (g_display_panel_attached) {
+    Serial.printf("[DISPLAY] panel readback: %s (panel_id=0x%04X)\n",
+                  display_panel::confirmed() ? "CONFIRMED" : "NOT CONFIRMED",
+                  static_cast<unsigned>(display_panel::panelId()));
+    Serial.printf("[DISPLAY] LVGL %d.%d.%d display driver: partial buffer %u lines (%u bytes)\n",
+                  LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH, 40u,
+                  static_cast<unsigned>(320u * 40u * 2u));
+    char report[200];
+    if (display_panel::confirmed()) {
+      const bool pattern_ok = display_panel::orientationSelfTest(report, sizeof(report));
+      Serial.printf("[DISPLAY] panel pattern test %s: %s\n", pattern_ok ? "PASS" : "FAIL", report);
+      const bool probe_ok = display_panel::pixelProbe(report, sizeof(report));
+      Serial.printf("[DISPLAY] LVGL->panel probe %s: %s\n", probe_ok ? "PASS" : "FAIL", report);
+    } else {
+      Serial.printf("[DISPLAY] %s\n", display_panel::lastError());
+      Serial.println(
+          "[DISPLAY] the shared UI is being pushed over SPI anyway; visual confirmation of the "
+          "glass is MANUAL REQUIRED");
+    }
+    Serial.println(
+        "[DISPLAY] language selector shown (RU/EN); serial console: lang ru|en, mode <id>, "
+        "stats, probe, orient, help");
+  } else {
+    Serial.printf(
+        "[ERROR][DISPLAY] ILI9341 display driver could not be created: %s — station continues "
+        "headless (Web UI, API and sensors are unaffected)\n",
+        display_panel::lastError());
+  }
+#else
   Serial.println(
       "[DISPLAY] LVGL/headless renderer initialized (headless: LVGL not linked — this is a "
       "supported configuration, see README section 12)");
+#endif
+
   Serial.printf("[DISPLAY] geometry=%ux%u profile=%s mode=%s\n",
                 static_cast<unsigned>(geometry.width), static_cast<unsigned>(geometry.height),
                 geometry.profile, displayModeId(g_display_mode));
-  displaySelfTest(buildPresentationModel(weatherModel()));
+  displaySelfTest(boot_model);
 }
 
-// Periodic display refresh. Quiet in NORMAL: a missing panel is a normal
-// configuration, not an error.
-void displayService() {
-  const uint32_t now = millis();
-  if (now - g_display_last_ms < Config::kDisplayUpdateMs) {
-    return;
-  }
-  g_display_last_ms = now;
-  const PresentationModel model = buildPresentationModel(weatherModel());
-  renderDisplay(model, g_display_mode, displayGeometry());
-  logDisplayFrame(g_display_mode, model);
-}
+// Defined after the Wi-Fi state block: the panel badge shows the network state,
+// and only the station (not the renderer) knows it.
+void displayService();
 
 // ---------------------------------------------------------------------------
 // Sensor layer: shared I2C bus diagnostics + BMP280
@@ -1103,6 +1149,9 @@ extern const uint8_t web_index_html_end[] asm("_binary_web_index_html_end");
 // additive decision — v1 stays byte-compatible.
 // ---------------------------------------------------------------------------
 constexpr uint16_t kWeatherApiVersion = 1;
+// Number of keys in the frozen v1 contract (documentation/status only; the JSON
+// writer below is the authority and is unchanged by this iteration).
+constexpr uint8_t kWeatherApiKeyCount = 9;
 
 const char* validityName(bool valid) { return valid ? "ok" : "stale"; }
 
@@ -1445,6 +1494,80 @@ void reportSensors() {
 }
 
 // ---------------------------------------------------------------------------
+// Display service — panel (LVGL, shared UI) or headless primitives.
+//
+// Defined here, after the Wi-Fi/HTTP state block: the panel's status badge shows
+// the network state, and only the station knows it. The renderer itself stays
+// display-only — it receives a filled StatusView and never reaches for Wi-Fi.
+// ---------------------------------------------------------------------------
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+namespace {
+/* hh:mm:ss since boot — the panel has no RTC, so this is an uptime clock. */
+void formatUptimeClock(uint32_t ms, char* buffer, size_t size) {
+  const uint32_t total_s = ms / 1000u;
+  snprintf(buffer, size, "%02u:%02u:%02u", static_cast<unsigned>((total_s / 3600u) % 24u),
+           static_cast<unsigned>((total_s / 60u) % 60u), static_cast<unsigned>(total_s % 60u));
+}
+
+ws_ui::StatusView buildDisplayStatus(const PresentationModel& model) {
+  static char s_clock[16];
+  ws_ui::StatusView status;
+  status.source = "LIVE";  // the panel shows this station's own sensors
+  status.connection = "OFFLINE";
+  if (g_wifi_phase == WifiPhase::kConnected) {
+    status.connection = "ONLINE";
+  } else if (g_wifi_phase == WifiPhase::kConnecting) {
+    status.connection = "CONNECTING";
+  }
+  status.endpoint = "192.168.1.111:80/api/weather";
+  status.http_status = g_http_running ? 200 : 0;
+  status.latency_ms = 0.0;
+  formatUptimeClock(millis(), s_clock, sizeof(s_clock));
+  status.last_update = s_clock;
+  uint32_t age = model.temperature.age_ms;
+  if (model.humidity.age_ms > age) { age = model.humidity.age_ms; }
+  if (model.pressure.age_ms > age) { age = model.pressure.age_ms; }
+  status.age_ms = age;
+  status.success_count = 0;
+  status.error_count = 0;
+  status.poll_count = 0;
+  status.fields_seen = static_cast<int>(kWeatherApiKeyCount);
+  status.fields_expected = static_cast<int>(kWeatherApiKeyCount);
+  status.note = (status.http_status != 0) ? "local sensors" : "Wi-Fi link down";
+  return status;
+}
+}  // namespace
+#endif
+
+void displayService() {
+  const uint32_t now = millis();
+
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+  if (g_display_panel_attached) {
+    display_panel::pollSerial();  // console: lang/mode/screen/probe/orient/stats
+    display_panel::service();     // LVGL tick + timers on every loop iteration
+    if (now - g_display_last_ms < Config::kPanelUpdateMs) {
+      return;
+    }
+    g_display_last_ms = now;
+    const PresentationModel model = buildPresentationModel(weatherModel());
+    display_panel::renderFrame(model, g_display_mode, buildDisplayStatus(model));
+    logDisplayFrame(g_display_mode, model);
+    return;
+  }
+#endif
+
+  // Headless (or panel not detected): lay out and count primitives, no pixels.
+  if (now - g_display_last_ms < Config::kDisplayUpdateMs) {
+    return;
+  }
+  g_display_last_ms = now;
+  const PresentationModel model = buildPresentationModel(weatherModel());
+  renderDisplay(model, g_display_mode, displayGeometry());
+  logDisplayFrame(g_display_mode, model);
+}
+
+// ---------------------------------------------------------------------------
 // Arduino entry points
 // ---------------------------------------------------------------------------
 void setup() {
@@ -1452,7 +1575,7 @@ void setup() {
   delay(200);  // short settle so the first boot banner is not lost over USB serial
 
   Serial.println();
-  Serial.println("[BOOT] ESP32 Weather Station — iteration 09: stabilisation + display boundary");
+  Serial.println("[BOOT] ESP32 Weather Station — iteration 10: physical ILI9341 backend");
   Serial.printf("[BOOT] weather API v%u at /api/weather (contract frozen, 9 fields)\n",
                 static_cast<unsigned>(kWeatherApiVersion));
   Serial.printf("[BOOT] logging: %s (WS_DEBUG_LOGS=%d)\n",

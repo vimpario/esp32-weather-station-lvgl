@@ -30,11 +30,23 @@
 #endif
 
 /* ------------------------------------------------------------------ basics */
-/* Same pixel format as the future ILI9341 panel (RGB565). */
+/* Same pixel format as the ILI9341 panel (RGB565). */
 #define LV_COLOR_DEPTH 16
 /* Single-threaded on both targets: lv_timer_handler() drives everything, so
  * animation timing and redraw order are identical. */
 #define LV_USE_OS 0
+
+/* ------------------------------------------------------------------ memory */
+/* The PC simulator keeps LVGL's built-in allocator (deterministic, no host
+ * allocator dependency in screenshots). The ESP32 panel build uses the normal
+ * C library heap instead of LVGL's 64 KB static pool: the station already has a
+ * live Wi-Fi/WebServer heap, allocation failures are reported by the standard
+ * allocator, and the pool would cost 64 KB of permanently reserved DRAM. */
+#if !defined(WS_PC_SIMULATOR)
+    #define LV_USE_STDLIB_MALLOC LV_STDLIB_CLIB
+    #define LV_USE_STDLIB_STRING LV_STDLIB_CLIB
+    #define LV_USE_STDLIB_SPRINTF LV_STDLIB_CLIB
+#endif
 
 /* ------------------------------------------------------------------- fonts */
 /* The SAME LVGL font assets on the PC and on the device (no desktop fonts). */

@@ -1,0 +1,754 @@
+// =============================================================================
+// display_panel.cpp — physical ILI9341 backend (DISPLAY_BACKEND=1).
+//
+// Hardware fixed by iteration 10 (module "2.4 TFT SPI 240x320 v1.3"):
+//   SCK=GPIO18 MOSI=GPIO23 MISO=GPIO19 CS=GPIO27 DC=GPIO26 RST=GPIO25, LED=3.3V.
+//   The pins are configured through TFT_eSPI build flags in platformio.ini
+//   (USER_SETUP_LOADED), so no library file is patched.
+//
+// Pipeline: TFT_eSPI (SPI master) <- LVGL flush callback <- shared UI
+// (include/lvgl_ui.h) <- PresentationModel <- main.cpp. Nothing in this file
+// reads a sensor or knows about Wi-Fi/HTTP.
+//
+// Buffer strategy: one partial draw buffer of 320x40 RGB565 pixels (25 600 B),
+// measured rather than guessed — a full 320x240 frame would cost 150 KiB and
+// cannot coexist with the Wi-Fi/WebServer heap on this board. With a 40-line
+// buffer the maximum flush is ~19 KiB (~5 ms at 40 MHz SPI).
+// =============================================================================
+
+#include "display_panel.h"
+
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+
+#include <Arduino.h>
+#include <TFT_eSPI.h>
+
+#include <string.h>
+
+#include "display_backend.h"
+#include "i18n.h"
+#include "lvgl_ui.h"
+#include "weather_core.h"
+
+#ifndef UI_DEFAULT_LOCALE
+#define UI_DEFAULT_LOCALE 1  /* 1 = RU, 0 = EN */
+#endif
+
+namespace display_panel {
+namespace {
+
+// ---------------------------------------------------------------- constants --
+constexpr int kWidth = 320;          /* logical landscape size (= UI geometry) */
+constexpr int kHeight = 240;
+constexpr int kBufferLines = 40;     /* 320x40x2 = 25 600 B draw buffer */
+constexpr uint32_t kLanguageScreenDwellMs = 3000;  /* selector visible, then UI */
+constexpr uint32_t kHistoryIntervalMs = 2000;
+constexpr int kHistoryMax = 192;
+constexpr uint32_t kStatsWindowMs = 5000;
+constexpr uint8_t kRotation = 1;     /* 1 = landscape 320x240 (rotation 3 = 180 deg flip) */
+
+constexpr Locale kDefaultLocale = (UI_DEFAULT_LOCALE != 0) ? Locale::kRu : Locale::kEn;
+
+// ---------------------------------------------------------------- hardware ---
+TFT_eSPI s_tft;
+
+alignas(4) lv_color_t s_draw_buf[kWidth * kBufferLines];
+lv_display_t* s_display = nullptr;
+
+bool s_attached = false;   /* LVGL display exists, frames are pushed over SPI */
+bool s_confirmed = false;  /* the SPI read path proved a controller is there */
+const char* s_error = "";
+uint16_t s_panel_id = 0;
+
+// ------------------------------------------------------------------- state ---
+ws_ui::Ui s_ui;
+Locale s_locale = kDefaultLocale;
+DisplayMode s_mode = DisplayMode::kNumeric;
+bool s_mode_applied = false;
+bool s_dashboard = false;
+uint32_t s_language_screen_ms = 0;
+uint32_t s_last_tick_ms = 0;
+
+// history ring fed from PresentationModel::fraction (no re-computation here)
+float s_history[3][kHistoryMax];
+int s_history_count = 0;
+uint32_t s_history_last_ms = 0;
+char s_history_label[16] = "";
+
+/* Last frame the station handed us: the serial diagnostics (`verify`) redraw
+   modes without waiting for the next 1 Hz update. */
+PresentationModel s_last_model;
+ws_ui::StatusView s_last_status;
+
+// statistics
+struct Counters {
+  uint32_t frames = 0;
+  uint32_t flushes = 0;
+  uint32_t pixels = 0;
+  uint32_t panel_reads = 0;
+  uint32_t heap_free = 0;
+  uint32_t window_frames = 0;
+  uint32_t window_start_ms = 0;
+  uint16_t fps_x10 = 0;
+};
+Counters s_counters;
+
+// serial console line buffer
+char s_line[48];
+size_t s_line_len = 0;
+
+// ------------------------------------------------------------- LVGL glue -----
+void flush_cb(lv_display_t* display, const lv_area_t* area, uint8_t* px_map) {
+  const int32_t w = area->x2 - area->x1 + 1;
+  const int32_t h = area->y2 - area->y1 + 1;
+  if (w > 0 && h > 0 && s_attached) {
+    /* TFT_eSPI expects big-endian RGB565 on the wire, LVGL produces native
+       little-endian, so swap = true. */
+    s_tft.startWrite();
+    s_tft.setAddrWindow(area->x1, area->y1, w, h);
+    s_tft.pushColors(reinterpret_cast<uint16_t*>(px_map), static_cast<uint32_t>(w * h), true);
+    s_tft.endWrite();
+    s_counters.flushes += 1;
+    s_counters.pixels += static_cast<uint32_t>(w * h);
+  }
+  lv_display_flush_ready(display);
+}
+
+uint16_t readPanelIdBytes() {
+  /* RDID4 (0x04) returns 3 bytes: 0x00 0x93 0x41. The exact dummy count differs
+     between controllers, so four bytes are read and the signature is searched. */
+  uint8_t bytes[4] = {0, 0, 0, 0};
+  for (uint8_t i = 0; i < 4; i += 1) {
+    bytes[i] = s_tft.readcommand8(0x04, i);
+  }
+  for (int i = 0; i + 1 < 4; i += 1) {
+    if (bytes[i] == 0x93 && bytes[i + 1] == 0x41) {
+      return 0x9341;
+    }
+  }
+  return 0;
+}
+
+uint16_t readPixelSafe(int32_t x, int32_t y) {
+  const uint16_t value = s_tft.readPixel(x, y);
+  s_counters.panel_reads += 1;
+  return value;
+}
+
+bool plausibleColor(uint16_t a, uint16_t b) {
+  /* The panel stores the exact RGB565 word we wrote; allow a tiny tolerance for
+     modules that return a shifted sample. */
+  const int dr = abs(((a >> 11) & 0x1F) - ((b >> 11) & 0x1F));
+  const int dg = abs(((a >> 5) & 0x3F) - ((b >> 5) & 0x3F));
+  const int db = abs((a & 0x1F) - (b & 0x1F));
+  return dr <= 2 && dg <= 3 && db <= 2;
+}
+
+// -------------------------------------------------------------- history ------
+void sampleHistory(const PresentationModel& model) {
+  const uint32_t now = millis();
+  if (s_history_count > 0 && now - s_history_last_ms < kHistoryIntervalMs) {
+    return;
+  }
+  s_history_last_ms = now;
+  if (s_history_count == kHistoryMax) {
+    for (int m = 0; m < 3; m += 1) {
+      memmove(&s_history[m][0], &s_history[m][1], sizeof(float) * (kHistoryMax - 1));
+    }
+    s_history_count -= 1;
+  }
+  /* fraction is already the normalised position inside the metric's range. */
+  s_history[0][s_history_count] = model.temperature.fraction;
+  s_history[1][s_history_count] = model.humidity.fraction;
+  s_history[2][s_history_count] = model.pressure.fraction;
+  s_history_count += 1;
+}
+
+ws_ui::HistoryView historyView() {
+  ws_ui::HistoryView view;
+  view.available = s_history_count >= 2;
+  view.count = s_history_count;
+  /* Localized window label, recomputed so a `lang` switch also updates the
+     chart axis of an already-collected buffer. */
+  formatRetention(static_cast<uint32_t>(kHistoryMax * kHistoryIntervalMs / 1000), s_locale,
+                  s_history_label, sizeof(s_history_label));
+  view.window_label = s_history_label;
+  for (int m = 0; m < 3; m += 1) {
+    view.series[m] = s_history[m];
+    view.series_count[m] = s_history_count;
+  }
+  return view;
+}
+
+// ------------------------------------------------------------ paint probe ----
+/* Isolates the layer that misbehaves: direct TFT_eSPI fill, the exact
+   pushColors call the flush uses, and a full-screen LVGL object. Each step reads
+   the pixels back from the panel's GRAM. */
+void paintDiagnostic() {
+  if (!s_attached) {
+    Serial.println("[PANEL] paint: panel not attached");
+    return;
+  }
+  s_tft.fillScreen(TFT_BLACK);
+  s_tft.fillRect(0, 0, 107, 240, TFT_RED);
+  s_tft.fillRect(107, 0, 107, 240, TFT_GREEN);
+  s_tft.fillRect(214, 0, 106, 240, TFT_BLUE);
+  Serial.printf("[PANEL] paint[1] direct fillRect bands: red=0x%04X green=0x%04X blue=0x%04X\n",
+                readPixelSafe(50, 120), readPixelSafe(160, 120), readPixelSafe(270, 120));
+
+  uint16_t block[64];
+  for (int i = 0; i < 64; i += 1) {
+    block[i] = 0xF800;
+  }
+  s_tft.startWrite();
+  s_tft.setAddrWindow(20, 20, 8, 8);
+  s_tft.pushColors(block, 64, true);
+  s_tft.endWrite();
+  Serial.printf("[PANEL] paint[2] direct pushColors red: read=0x%04X expect=0xF800\n",
+                readPixelSafe(22, 22));
+
+  lv_obj_t* screen = lv_display_get_screen_active(s_display);
+  lv_obj_t* fill = lv_obj_create(screen);
+  lv_obj_set_size(fill, 320, 240);
+  lv_obj_set_pos(fill, 0, 0);
+  lv_obj_set_style_radius(fill, 0, LV_PART_MAIN);
+  lv_obj_set_style_border_width(fill, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(fill, 0, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(fill, lv_color_hex(0xFF0000), LV_PART_MAIN); /* #FF0000 = red */
+  lv_obj_set_style_bg_opa(fill, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_invalidate(screen);
+  lv_refr_now(s_display);
+  Serial.printf("[PANEL] paint[3] LVGL full red: 0x%04X 0x%04X 0x%04X (expect 0xF800)\n",
+                readPixelSafe(10, 10), readPixelSafe(160, 120), readPixelSafe(300, 220));
+  lv_obj_delete(fill);
+  lv_obj_invalidate(screen);
+  lv_refr_now(s_display);
+}
+
+/* FNV-1a over a 16x12 grid of the glass: a cheap, deterministic fingerprint of
+   what the panel really holds. Used by `verify` to prove that modes/locales/
+   screens produce different pictures on the glass. */
+uint32_t sampleHash() {
+  uint32_t hash = 2166136261u;
+  for (int y = 10; y < 240; y += 20) {
+    for (int x = 10; x < 320; x += 20) {
+      const uint16_t pixel = readPixelSafe(x, y);
+      hash = (hash ^ pixel) * 16777619u;
+    }
+  }
+  return hash;
+}
+
+/** Counts pixels clearly brighter than the glass card background in a
+ *  rectangle. The value text is drawn in the semantic colour (e.g. #43D19E for
+ *  a comfort temperature), which is well above 0x3000 in RGB565, while the card
+ *  background sits around 0x1100. */
+int countBrightPixels(int x0, int y0, int x1, int y1) {
+  int bright = 0;
+  for (int y = y0; y < y1; y += 2) {
+    for (int x = x0; x < x1; x += 2) {
+      const uint16_t p = readPixelSafe(x, y);
+      if (p > 0x3000u) {
+        bright += 1;
+      }
+    }
+  }
+  return bright;
+}
+
+/* End-to-end proof on the glass: every mode must produce a different picture,
+   RU and EN must differ, and the language screen must differ from the dashboard.
+   A visible numeric dashboard must contain bright text pixels in the value area. */
+bool verifyAll() {
+  if (!s_attached) {
+    Serial.println("[PANEL] verify: panel not attached");
+    return false;
+  }
+  const bool saved_animations = s_ui.animations;
+  s_ui.animations = false;  /* deterministic pictures, no mid-animation samples */
+  s_dashboard = true;
+  s_mode_applied = false;
+  setLocale(Locale::kRu);
+  delay(200);
+  lv_refr_now(s_display);
+
+  DisplayMode modes[kDisplayModeCount] = {DisplayMode::kNumeric, DisplayMode::kHorizontal,
+                                          DisplayMode::kBars, DisplayMode::kGauges,
+                                          DisplayMode::kHistory};
+  uint32_t hashes[kDisplayModeCount] = {0};
+  for (uint8_t i = 0; i < kDisplayModeCount; i += 1) {
+    s_mode = modes[i];
+    s_mode_applied = false;
+    ws_ui::ui_set_mode(s_ui, s_mode);
+    s_mode_applied = true;
+    ws_ui::ui_update(s_ui, s_last_model, nullptr);
+    ws_ui::ui_update_status(s_ui, s_last_status);
+    if (s_mode == DisplayMode::kHistory) {
+      ws_ui::ui_update_history(s_ui, s_last_model, historyView());
+    }
+    delay(250);
+    lv_refr_now(s_display);
+    hashes[i] = sampleHash();
+    Serial.printf("[PANEL] verify: mode=%-10s hash=0x%08X\n", displayModeId(modes[i]),
+                  static_cast<unsigned>(hashes[i]));
+  }
+  int unique = 0;
+  for (uint8_t i = 0; i < kDisplayModeCount; i += 1) {
+    bool duplicate = false;
+    for (uint8_t j = 0; j < i; j += 1) {
+      if (hashes[i] == hashes[j]) {
+        duplicate = true;
+      }
+    }
+    if (!duplicate) {
+      unique += 1;
+    }
+  }
+
+  /* numeric dashboard: the value area must contain bright text pixels */
+  s_mode = DisplayMode::kNumeric;
+  s_mode_applied = false;
+  ws_ui::ui_set_mode(s_ui, s_mode);
+  s_mode_applied = true;
+  ws_ui::ui_update(s_ui, s_last_model, nullptr);
+  delay(250);
+  lv_refr_now(s_display);
+  const DisplayLayout layout = computeLayout(s_mode, s_last_model, s_ui.geometry);
+  const int bright = countBrightPixels(layout.metrics[0].value.x, layout.metrics[0].value.y,
+                                       layout.metrics[0].value.x + layout.metrics[0].value.w,
+                                       layout.metrics[0].value.y + layout.metrics[0].value.h);
+  const uint32_t hash_ru = sampleHash();
+
+  setLocale(Locale::kEn);
+  delay(400);
+  lv_refr_now(s_display);
+  const uint32_t hash_en = sampleHash();
+
+  const uint32_t hash_dashboard = hash_en;
+  ws_ui::ui_apply_text_locale(s_ui, Locale::kEn);
+  ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
+  delay(400);
+  lv_refr_now(s_display);
+  const uint32_t hash_language = sampleHash();
+  s_dashboard = true;
+  setLocale(Locale::kEn);
+  delay(300);
+  lv_refr_now(s_display);
+
+  const bool modes_differ = (unique == kDisplayModeCount);
+  const bool locales_differ = (hash_ru != hash_en);
+  const bool screen_differs = (hash_language != hash_dashboard);
+  const bool text_visible = bright >= 12;
+  Serial.printf(
+      "[PANEL] verify: unique modes=%d/%d locale_ru=0x%08X locale_en=0x%08X "
+      "language_screen=0x%08X bright_value_pixels=%d\n",
+      unique, static_cast<int>(kDisplayModeCount), static_cast<unsigned>(hash_ru),
+      static_cast<unsigned>(hash_en), static_cast<unsigned>(hash_language), bright);
+  const bool ok = modes_differ && locales_differ && screen_differs && text_visible;
+  Serial.printf("[PANEL] verify %s: modes %s, locales %s, language screen %s, text %s\n",
+                ok ? "PASS" : "FAIL", modes_differ ? "ok" : "SAME",
+                locales_differ ? "ok" : "SAME", screen_differs ? "ok" : "SAME",
+                text_visible ? "ok" : "NOT FOUND");
+  s_ui.animations = saved_animations;
+  return ok;
+}
+
+// ------------------------------------------------------------- console -------
+void printHelp() {
+  Serial.println("[PANEL] cmd: mode <numeric|horizontal|bars|gauges|history> | lang <ru|en> | "
+                 "screen <lang|dashboard> | hist clear | probe | paint | orient | dump | verify | stats | help");
+}
+
+void printStats() {
+  const Stats s = stats();
+  Serial.printf(
+      "[PANEL] stats: locale=%s mode=%s frames=%u flushes=%u pixels=%u fps=%u.%u heap=%u "
+      "history=%d/%d panel_id=0x%04X\n",
+      localeId(s_locale), displayModeId(s_mode), static_cast<unsigned>(s.frames),
+      static_cast<unsigned>(s.flushes), static_cast<unsigned>(s.pixels),
+      static_cast<unsigned>(s.fps_x10 / 10), static_cast<unsigned>(s.fps_x10 % 10),
+      static_cast<unsigned>(s.heap_free), s_history_count, kHistoryMax,
+      static_cast<unsigned>(s_panel_id));
+}
+
+void handleCommand(char* line) {
+  char* cursor = line;
+  while (*cursor == ' ') { cursor += 1; }
+  if (strcmp(cursor, "help") == 0) {
+    printHelp();
+  } else if (strncmp(cursor, "mode ", 5) == 0) {
+    const char* id = cursor + 5;
+    for (uint8_t i = 0; i < kDisplayModeCount; i += 1) {
+      if (strcmp(id, displayModeId(displayModeAt(i))) == 0) {
+        setMode(displayModeAt(i));
+        Serial.printf("[PANEL] mode=%s\n", displayModeId(s_mode));
+        return;
+      }
+    }
+    Serial.printf("[PANEL] unknown mode: %s\n", id);
+  } else if (strncmp(cursor, "lang ", 5) == 0) {
+    const Locale locale = localeFromId(cursor + 5);
+    if (locale == Locale::kNone) {
+      Serial.println("[PANEL] usage: lang ru|en");
+    } else {
+      setLocale(locale);
+      Serial.printf("[PANEL] locale=%s\n", localeId(s_locale));
+    }
+  } else if (strncmp(cursor, "screen ", 7) == 0) {
+    if (strcmp(cursor + 7, "lang") == 0) {
+      s_dashboard = false;
+      s_language_screen_ms = millis();
+      ws_ui::ui_apply_text_locale(s_ui, s_locale);
+      ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
+      lv_obj_invalidate(lv_display_get_screen_active(s_display));
+      Serial.println("[PANEL] screen=language-selection");
+    } else if (strcmp(cursor + 7, "dashboard") == 0) {
+      s_dashboard = true;
+      s_mode_applied = false;
+      ws_ui::ui_apply_locale(s_ui, s_locale);
+      Serial.println("[PANEL] screen=dashboard");
+    } else {
+      Serial.println("[PANEL] usage: screen lang|dashboard");
+    }
+  } else if (strcmp(cursor, "hist clear") == 0) {
+    s_history_count = 0;
+    s_history_last_ms = 0;
+    Serial.println("[PANEL] history cleared");
+  } else if (strcmp(cursor, "probe") == 0) {
+    char report[200];
+    if (pixelProbe(report, sizeof(report))) {
+      Serial.printf("[PANEL] probe PASS: %s\n", report);
+    } else {
+      Serial.printf("[PANEL] probe FAIL: %s\n", report);
+    }
+  } else if (strcmp(cursor, "orient") == 0) {
+    char report[200];
+    const bool ok = orientationSelfTest(report, sizeof(report));
+    Serial.printf("[PANEL] orientation %s: %s\n", ok ? "PASS" : "FAIL", report);
+  } else if (strcmp(cursor, "dump") == 0) {
+    char report[320];
+    dumpPixels(report, sizeof(report));
+    Serial.printf("[PANEL] dump: %s\n", report);
+  } else if (strcmp(cursor, "paint") == 0) {
+    paintDiagnostic();
+  } else if (strcmp(cursor, "verify") == 0) {
+    verifyAll();
+  } else if (strcmp(cursor, "stats") == 0) {
+    printStats();
+  } else if (cursor[0] != '\0') {
+    Serial.printf("[PANEL] unknown command: %s (try help)\n", cursor);
+  }
+}
+
+}  // namespace
+
+// ------------------------------------------------------------------ public ---
+bool begin() {
+  s_error = "";
+  s_panel_id = 0;
+  s_confirmed = false;
+
+  s_tft.init();
+  s_tft.setRotation(kRotation);
+  s_tft.fillScreen(TFT_BLACK);
+
+  /* Two independent software proofs of a real controller:
+     1. RDID4 (0x04) -> 0x93 0x41. Standard ILI9341 identification.
+     2. write a pattern and read it back. This also catches modules whose ID
+        command is silent but whose GRAM read works, and it proves the byte order
+        on the wire (a wrong swap returns 0x00F8 instead of 0xF800). */
+  s_panel_id = readPanelIdBytes();
+  if (s_panel_id == 0x9341) {
+    s_confirmed = true;
+  } else {
+    s_tft.fillScreen(TFT_BLACK);
+    s_tft.fillRect(40, 40, 60, 60, TFT_MAGENTA);
+    const uint16_t probe = readPixelSafe(70, 70);
+    s_tft.fillScreen(TFT_BLACK);
+    if (plausibleColor(probe, TFT_MAGENTA)) {
+      s_confirmed = true;
+      s_error = "RDID4 silent but GRAM readback works (write-only ID)";
+    }
+  }
+  if (!s_confirmed) {
+    s_error =
+        "no SPI answer: neither RDID4 nor GRAM readback returned data — check MISO/CS/DC/RST and "
+        "the 3.3 V rail (if the module's SDO is not connected the UI is still pushed, but "
+        "software cannot confirm the panel)";
+  }
+
+  lv_init();
+  s_display = lv_display_create(kWidth, kHeight);
+  if (s_display == nullptr) {
+    s_error = "lv_display_create failed (out of memory)";
+    s_attached = false;
+    return false;
+  }
+  lv_display_set_flush_cb(s_display, flush_cb);
+  lv_display_set_buffers(s_display, s_draw_buf, nullptr, sizeof(s_draw_buf),
+                         LV_DISPLAY_RENDER_MODE_PARTIAL);
+  lv_display_set_default(s_display);
+
+  ws_ui::ui_build(s_ui, lv_display_get_screen_active(s_display), kGeometry320x240);
+  ws_ui::ui_apply_text_locale(s_ui, s_locale);
+  ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
+
+  s_last_tick_ms = millis();
+  s_language_screen_ms = s_last_tick_ms;
+  s_counters.window_start_ms = s_last_tick_ms;
+  s_counters.heap_free = ESP.getFreeHeap();
+  s_attached = true;
+  lv_obj_invalidate(lv_display_get_screen_active(s_display));
+  lv_refr_now(s_display);
+  return true;
+}
+
+bool attached() { return s_attached; }
+bool confirmed() { return s_confirmed; }
+uint16_t panelId() { return s_panel_id; }
+void setMode(DisplayMode mode) {
+  if (mode == s_mode) {
+    return;
+  }
+  s_mode = mode;
+  s_mode_applied = false;
+  if (s_dashboard && s_attached) {
+    ws_ui::ui_set_mode(s_ui, s_mode);
+    s_mode_applied = true;
+    lv_obj_invalidate(lv_display_get_screen_active(s_display));
+  }
+}
+DisplayMode mode() { return s_mode; }
+void setLocale(Locale locale) {
+  if (locale == Locale::kNone) {
+    return;
+  }
+  s_locale = locale;
+  if (!s_attached) {
+    return;
+  }
+  if (s_dashboard) {
+    ws_ui::ui_apply_locale(s_ui, s_locale);
+    lv_obj_invalidate(lv_display_get_screen_active(s_display));
+  } else {
+    ws_ui::ui_apply_text_locale(s_ui, s_locale);
+    ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
+    lv_obj_invalidate(lv_display_get_screen_active(s_display));
+  }
+}
+Locale locale() { return s_locale; }
+const char* lastError() { return s_error; }
+
+void service() {
+  if (!s_attached) {
+    return;
+  }
+  const uint32_t now = millis();
+  const uint32_t delta = now - s_last_tick_ms;
+  s_last_tick_ms = now;
+  if (delta > 0) {
+    lv_tick_inc(delta);
+  }
+  lv_timer_handler();
+
+  if (!s_dashboard && now - s_language_screen_ms >= kLanguageScreenDwellMs) {
+    /* This module has no touch/button input, so after the selector has been
+       shown on the glass the panel continues with the configured locale
+       (UI_DEFAULT_LOCALE, overridable at runtime with `lang ru|en`). */
+    s_dashboard = true;
+    s_mode_applied = false;
+    ws_ui::ui_apply_locale(s_ui, s_locale);
+    lv_obj_invalidate(lv_display_get_screen_active(s_display));
+    Serial.printf("[PANEL] language screen complete -> dashboard, locale=%s\n",
+                  localeId(s_locale));
+  }
+
+  if (s_counters.window_start_ms == 0) {
+    s_counters.window_start_ms = now;
+    s_counters.window_frames = 0;
+  }
+  if (now - s_counters.window_start_ms >= kStatsWindowMs) {
+    const uint32_t elapsed = now - s_counters.window_start_ms;
+    s_counters.fps_x10 =
+        static_cast<uint16_t>((s_counters.window_frames * 10000UL) / (elapsed == 0 ? 1 : elapsed));
+    s_counters.window_frames = 0;
+    s_counters.window_start_ms = now;
+  }
+}
+
+void renderFrame(const PresentationModel& model, DisplayMode mode,
+                 const ws_ui::StatusView& status) {
+  if (!s_attached) {
+    return;
+  }
+  sampleHistory(model);
+  s_last_model = model;
+  s_last_status = status;
+  if (!s_dashboard) {
+    return;  /* the locale selector is a static screen */
+  }
+  if (!s_mode_applied || mode != s_mode) {
+    s_mode = mode;
+    ws_ui::ui_set_mode(s_ui, s_mode);
+    s_mode_applied = true;
+  }
+  ws_ui::ui_update(s_ui, model, nullptr);
+  ws_ui::ui_update_status(s_ui, status);
+  if (s_mode == DisplayMode::kHistory) {
+    ws_ui::ui_update_history(s_ui, model, historyView());
+  }
+  s_counters.frames += 1;
+  s_counters.window_frames += 1;
+  s_counters.heap_free = ESP.getFreeHeap();
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    const int value = Serial.read();
+    if (value < 0) {
+      break;
+    }
+    const char c = static_cast<char>(value);
+    if (c == '\r') {
+      continue;
+    }
+    if (c == '\n') {
+      s_line[s_line_len] = '\0';
+      if (s_line_len > 0) {
+        handleCommand(s_line);
+      }
+      s_line_len = 0;
+      continue;
+    }
+    if (s_line_len + 1 < sizeof(s_line)) {
+      s_line[s_line_len] = c;
+      s_line_len += 1;
+    }
+  }
+}
+
+Stats stats() {
+  Stats s;
+  s.frames = s_counters.frames;
+  s.flushes = s_counters.flushes;
+  s.pixels = s_counters.pixels;
+  s.panel_reads = s_counters.panel_reads;
+  s.heap_free = s_counters.heap_free;
+  s.fps_x10 = s_counters.fps_x10;
+  return s;
+}
+
+bool orientationSelfTest(char* report, size_t report_size) {
+  if (report != nullptr && report_size > 0) {
+    report[0] = '\0';
+  }
+  if (!s_attached) {
+    if (report != nullptr) {
+      snprintf(report, report_size, "panel not attached");
+    }
+    return false;
+  }
+  /* Asymmetric pattern: four quadrants plus a magenta marker in the top-left
+     corner. The readback below proves the write path AND the wire byte order
+     (a wrong swap would return 0x00F8 instead of 0xF800). Rotation itself can
+     only be confirmed visually — this test reports what the glass holds. */
+  s_tft.fillScreen(TFT_BLACK);
+  s_tft.fillRect(0, 0, 160, 120, TFT_RED);
+  s_tft.fillRect(160, 0, 160, 120, TFT_GREEN);
+  s_tft.fillRect(0, 120, 160, 120, TFT_BLUE);
+  s_tft.fillRect(160, 120, 160, 120, TFT_WHITE);
+  s_tft.fillRect(0, 0, 12, 12, TFT_MAGENTA);
+
+  const uint16_t tl = readPixelSafe(6, 6);
+  const uint16_t tr = readPixelSafe(315, 6);
+  const uint16_t bl = readPixelSafe(6, 234);
+  const uint16_t br = readPixelSafe(315, 234);
+  const bool ok = plausibleColor(tl, TFT_MAGENTA) && plausibleColor(tr, TFT_GREEN) &&
+                  plausibleColor(bl, TFT_BLUE) && plausibleColor(br, TFT_WHITE);
+
+  if (report != nullptr && report_size > 0) {
+    snprintf(report, report_size,
+             "rotation=%u TL=0x%04X TR=0x%04X BL=0x%04X BR=0x%04X (expected magenta/green/blue/white)",
+             static_cast<unsigned>(kRotation), tl, tr, bl, br);
+  }
+  s_tft.fillScreen(TFT_BLACK);
+  /* Repaint the whole UI after the pattern test. */
+  lv_obj_invalidate(lv_display_get_screen_active(s_display));
+  lv_refr_now(s_display);
+  return ok;
+}
+
+bool pixelProbe(char* report, size_t report_size) {
+  if (report != nullptr && report_size > 0) {
+    report[0] = '\0';
+  }
+  if (!s_attached) {
+    if (report != nullptr) {
+      snprintf(report, report_size, "panel not attached");
+    }
+    return false;
+  }
+  /* Fill the WHOLE screen through LVGL (one temporary top object, no positional
+     ambiguity) and read several points back from the panel's GRAM: this
+     exercises object -> raster -> flush -> SPI -> GRAM including byte order. */
+  lv_obj_t* screen = lv_display_get_screen_active(s_display);
+  lv_obj_t* probe = lv_obj_create(screen);
+  lv_obj_set_size(probe, 320, 240);
+  lv_obj_set_pos(probe, 0, 0);
+  lv_obj_remove_flag(probe, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_radius(probe, 0, LV_PART_MAIN);
+  lv_obj_set_style_border_width(probe, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(probe, 0, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(probe, lv_color_hex(0xFF0000), LV_PART_MAIN); /* #FF0000 = red */
+  lv_obj_set_style_bg_opa(probe, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_invalidate(screen);
+  lv_refr_now(s_display);
+
+  const uint16_t p1 = readPixelSafe(10, 10);
+  const uint16_t p2 = readPixelSafe(160, 120);
+  const uint16_t p3 = readPixelSafe(300, 220);
+  lv_obj_delete(probe);
+  lv_obj_invalidate(screen);
+  lv_refr_now(s_display);
+
+  const bool ok = plausibleColor(p1, 0xF800) && plausibleColor(p2, 0xF800) &&
+                  plausibleColor(p3, 0xF800);
+  if (report != nullptr && report_size > 0) {
+    snprintf(report, report_size,
+             "panel_id=0x%04X readback=(0x%04X,0x%04X,0x%04X) expected=0xF800 (#FF0000 red) reads=%u",
+             s_panel_id, p1, p2, p3, static_cast<unsigned>(s_counters.panel_reads));
+  }
+  return ok;
+}
+
+void dumpPixels(char* report, size_t report_size) {
+  if (report != nullptr && report_size > 0) {
+    report[0] = '\0';
+  }
+  if (!s_attached) {
+    return;
+  }
+  if (report == nullptr || report_size == 0) {
+    return;
+  }
+  /* 4x3 grid of the glass (five sampled columns plus the header/status band). */
+  size_t used = 0;
+  const int16_t xs[] = {8, 108, 160, 212, 311};
+  const int16_t ys[] = {6, 60, 150, 234};
+  for (int yi = 0; yi < 4; yi += 1) {
+    for (int xi = 0; xi < 5; xi += 1) {
+      const int16_t x = xs[xi];
+      const int16_t y = ys[yi];
+      const int written = snprintf(report + used, report_size - used, "%s(%d,%d)=0x%04X",
+                                   (xi == 0 && yi == 0) ? "" : " ", x, y, readPixelSafe(x, y));
+      if (written <= 0 || static_cast<size_t>(written) >= report_size - used) {
+        return;
+      }
+      used += static_cast<size_t>(written);
+    }
+  }
+}
+
+}  // namespace display_panel
+
+#endif /* DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341 */
