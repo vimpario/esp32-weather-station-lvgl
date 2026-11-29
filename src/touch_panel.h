@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // =============================================================================
 // touch_panel.h — XPT2046-compatible resistive touch (ITERATION 11).
@@ -76,6 +76,16 @@ bool indevReady();
 
 /* True when a valid calibration is loaded from NVS or was just saved. */
 bool calibrated();
+
+/* True while the on-glass debug overlay and the UI event log are enabled
+ * (`touch debug on`). */
+bool debugEnabled();
+
+/* One filtered raw sample for diagnostics (no state change). */
+bool diagnosticRaw(uint16_t* x, uint16_t* y, uint16_t* z);
+
+/* Clears LVGL indev press/active-object state (used when screens are replaced). */
+void resetInput();
 
 /* True when the caller should show the language selector after calibration. */
 bool consumeCalibrationJustFinished();

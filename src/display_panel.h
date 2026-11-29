@@ -44,6 +44,14 @@ namespace display_panel {
 /* Shared bus owner (used by the XPT2046 touch layer). */
 TFT_eSPI& tft();
 
+/* Claims the SPI bus right after reset: both chip selects driven HIGH and their
+ * pins made outputs before anything (sensors, display init, touch) touches the
+ * bus. Call it first in setup(). */
+void prepareBus();
+
+/* Full-screen pattern + chip-select diagnostics (`spidiag`). */
+bool spiDiagnostic();
+
 /* Returns false only when the LVGL display cannot be created at all (out of
  * memory). The SPI write path is always enabled: if the module's readback does
  * not answer, the UI is still pushed so a panel that simply lacks MISO support

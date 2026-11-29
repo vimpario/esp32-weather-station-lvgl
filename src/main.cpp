@@ -1572,6 +1572,11 @@ void displayService() {
 // ---------------------------------------------------------------------------
 void setup() {
   Serial.begin(Config::kSerialBaud);
+#if DISPLAY_BACKEND == DISPLAY_BACKEND_ILI9341
+  /* FIRST action after reset: both SPI chip selects driven HIGH (the touch
+     controller shares SCK/MOSI/MISO and its CS floats until this point). */
+  display_panel::prepareBus();
+#endif
   delay(200);  // short settle so the first boot banner is not lost over USB serial
 
   Serial.println();

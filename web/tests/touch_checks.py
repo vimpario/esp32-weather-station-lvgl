@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+﻿#!/usr/bin/env python3
 """Touch-subsystem checks for ITERATION 11 (XPT2046 + LVGL 9 indev).
 
 Run:  python web/tests/touch_checks.py <firmware-root>
@@ -129,6 +129,34 @@ check("language toggle caption switches RU/EN", '(locale == Locale::kEn) ? "RU" 
 check("short RU numeric label is abbreviated to fit the segment (5 glyphs)",
       '{"ЧИСЛ", "NUM"}' in I18N)
 
+# 11. ITERATION 11.1 regressions (SPI bus discipline + LVGL input lifecycle)
+check("both chip selects are claimed HIGH before the first SPI transaction",
+      "prepareBus();" in PANEL and PANEL.index("prepareBus();") < PANEL.index("s_tft.init();"))
+check("bus claiming never reconfigures SCK/MOSI/MISO (IO-mux safe)",
+      "pinMode(TFT_SCLK" not in PANEL and "pinMode(TFT_MOSI" not in PANEL and
+      "pinMode(TFT_MISO" not in PANEL and "pinMode(TOUCH_CS, OUTPUT)" in PANEL)
+check("display init is verified via GRAM and retried at most once",
+      "verifyPanelGram()" in PANEL and PANEL.count("s_tft.init();") == 2)
+check("rotation is set to landscape before the GRAM verification",
+      PANEL.index("setRotation(kRotation)") < PANEL.index("display_ok = verifyPanelGram()"))
+check("touch polling is unconditional (no IRQ-gated sample skipping)",
+      "pollSample(uint16_t* x, uint16_t* y, uint16_t* z) { return readRaw(x, y, z); }" in TOUCH_CODE
+      and "counter & 0x07" not in TOUCH_CODE)
+# screen order inside the touch module
+idx_show = TOUCH_CODE.index("showMainScreen();", TOUCH_CODE.index("void finishCalibration"))
+idx_destroy = TOUCH_CODE.index("destroyCalibrationUi();", TOUCH_CODE.index("void finishCalibration"))
+check("calibration exit: load main screen, then delete the overlay screen", idx_show < idx_destroy)
+check("LVGL indev state is reset after the calibration screens",
+      "lv_indev_reset(" in TOUCH_CODE and "resetInput()" in TOUCH_CODE)
+check("touch debug overlay exists and is opt-in",
+      'strcmp(cursor, "debug on")' in TOUCH_CODE and 'strcmp(cursor, "debug off")' in TOUCH_CODE
+      and "lv_display_get_layer_top" in TOUCH_CODE)
+check("SPI diagnostic covers colours, checkerboard, grid and TFT/touch alternation",
+      "spiDiagnostic()" in PANEL and "checkerboard" in PANEL and "pixel grid" in PANEL
+      and "tft <-> touch alternation" in PANEL)
+check("ten-hard-reset test is committed", (ROOT / "web" / "tests" / "cold_boot_test.py").exists())
+check("debounce is testable and covered by the on-device self-test",
+      "updateDebounce(" in TOUCH_CODE and "debounce: three stable samples fire exactly once" in TOUCH)
 print("")
 print(f"touch checks: {passed} passed, {failed} failed")
 sys.exit(0 if failed == 0 else 1)

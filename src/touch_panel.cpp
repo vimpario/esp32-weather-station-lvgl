@@ -1,4 +1,4 @@
-// =============================================================================
+﻿// =============================================================================
 // touch_panel.cpp — XPT2046 touch input, calibration and LVGL 9 indev.
 //
 // Why TFT_eSPI's touch code: the library already implements the XPT2046 SPI
@@ -112,6 +112,12 @@ lv_obj_t* s_cross[2] = {nullptr, nullptr};
 lv_obj_t* s_cal_hint = nullptr;
 lv_obj_t* s_cal_progress = nullptr;
 lv_obj_t* s_dot[kCalibrationPoints] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+
+/* Debug overlay (top layer): marker at the last logical point + raw/logical text. */
+bool s_debug = false;
+lv_obj_t* s_debug_root = nullptr;
+lv_obj_t* s_debug_marker = nullptr;
+lv_obj_t* s_debug_text = nullptr;
 
 const int16_t kTargets[kCalibrationPoints][2] = {
     {16, 16}, {304, 16}, {304, 224}, {16, 224}, {160, 120}};
@@ -281,18 +287,29 @@ bool readRaw(uint16_t* x, uint16_t* y, uint16_t* z) {
   return true;
 }
 
-bool pollSample(uint16_t* x, uint16_t* y, uint16_t* z) {
-  if (!irqLow()) {
-    /* XPT2046 PENIRQ is open drain: high means "no finger". Every 8th poll still
-       reads the controller, so a module without a wired IRQ keeps working. */
-    static uint8_t counter = 0;
-    counter += 1;
-    if ((counter & 0x07) != 0) {
-      return false;
-    }
+/* Debounce state machine, shared by the LVGL read callback and `touch selftest`.
+ * Returns true exactly once per accepted state change: a state change needs
+ * kSettleSamples identical reads, so a single noisy sample cannot fire a click
+ * and a held finger cannot re-fire. */
+bool updateDebounce(bool touched) {
+  if (touched == s_raw_pressed) {
+    s_stable = 0;
+    return false;
   }
-  return readRaw(x, y, z);
+  if (++s_stable < kSettleSamples) {
+    return false;
+  }
+  s_stable = 0;
+  s_raw_pressed = touched;
+  return true;
 }
+/* Always read the controller. A burst of 5 raw reads + one pressure read costs
+ * ~160 us at 2.5 MHz every LVGL poll (30 ms), which is negligible and, unlike an
+ * IRQ-gated every-Nth read, cannot starve the debounce: with the gate, seven of
+ * eight polls reported "no touch", the debounce counter reset each time and the
+ * LVGL pointer never reached PRESSED — the reason the language buttons did not
+ * react after calibration. The IRQ line is still reported by `touch status`. */
+bool pollSample(uint16_t* x, uint16_t* y, uint16_t* z) { return readRaw(x, y, z); }
 
 // --------------------------------------------------------- NVS persistence ---
 void loadCalibration() {
@@ -458,10 +475,74 @@ void finishCalibration(bool ok) {
     s_calibrated = false;
     Serial.println("[ERROR][TOUCH] calibration failed: points are too far off, run `touch calibrate`");
   }
-  destroyCalibrationUi();
+  /* Load the main screen FIRST, then delete the calibration screen: deleting the
+     currently active screen leaves LVGL's display/indev state pointing at freed
+     objects (the reason taps did nothing after a successful calibration). */
   showMainScreen();
+  destroyCalibrationUi();
+  resetInput();
 }
 
+// ---------------------------------------------------------- debug overlay ---
+/* Top-layer overlay for the physical calibration: a marker at the last logical
+   point plus one text line (RAW / LOGICAL / STATE). It is created ONLY by
+   `touch debug on` and never feeds events, so it cannot mask the UI. */
+void destroyDebugOverlay() {
+  if (s_debug_root != nullptr) {
+    lv_obj_delete(s_debug_root);
+  }
+  s_debug_root = nullptr;
+  s_debug_marker = nullptr;
+  s_debug_text = nullptr;
+}
+
+void createDebugOverlay() {
+  destroyDebugOverlay();
+  lv_obj_t* top = lv_display_get_layer_top(s_display);
+  if (top == nullptr) {
+    return;
+  }
+  s_debug_root = lv_obj_create(top);
+  lv_obj_remove_flag(s_debug_root, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_size(s_debug_root, kWidth, kHeight);
+  lv_obj_set_pos(s_debug_root, 0, 0);
+  lv_obj_set_style_bg_opa(s_debug_root, LV_OPA_TRANSP, LV_PART_MAIN);
+  lv_obj_set_style_border_width(s_debug_root, 0, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(s_debug_root, 0, LV_PART_MAIN);
+
+  s_debug_marker = lv_obj_create(s_debug_root);
+  lv_obj_remove_flag(s_debug_marker, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_size(s_debug_marker, 10, 10);
+  lv_obj_set_style_radius(s_debug_marker, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+  lv_obj_set_style_bg_color(s_debug_marker, lv_color_hex(0xFF3B30), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(s_debug_marker, LV_OPA_COVER, LV_PART_MAIN);
+  lv_obj_set_style_border_color(s_debug_marker, lv_color_hex(0xFFFFFF), LV_PART_MAIN);
+  lv_obj_set_style_border_width(s_debug_marker, 1, LV_PART_MAIN);
+
+  s_debug_text = lv_label_create(s_debug_root);
+  lv_obj_remove_flag(s_debug_text, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_set_style_text_font(s_debug_text, &ws_font_14, LV_PART_MAIN);
+  lv_obj_set_style_text_color(s_debug_text, lv_color_hex(0xEEF4FF), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(s_debug_text, lv_color_hex(0x000000), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(s_debug_text, 190, LV_PART_MAIN);
+  lv_obj_set_style_pad_all(s_debug_text, 2, LV_PART_MAIN);
+  lv_obj_set_pos(s_debug_text, 2, kHeight - 20);
+  lv_label_set_text(s_debug_text, "touch debug");
+}
+
+void updateDebugOverlay(bool valid, int16_t lx, int16_t ly) {
+  if (!s_debug || s_debug_marker == nullptr || s_debug_text == nullptr) {
+    return;
+  }
+  char text[96];
+  snprintf(text, sizeof(text), "raw=%u,%u z=%u  log=%d,%d  %s", s_raw_x, s_raw_y, s_raw_z, lx, ly,
+           valid ? "PRESSED" : "RELEASED");
+  lv_label_set_text(s_debug_text, text);
+  if (valid) {
+    lv_obj_set_pos(s_debug_marker, lx - 5, ly - 5);
+  }
+  lv_obj_remove_flag(s_debug_marker, LV_OBJ_FLAG_HIDDEN);
+}
 // ------------------------------------------------------------- console -------
 void printStatus() {
   const Status s = status();
@@ -540,11 +621,7 @@ bool begin(lv_display_t* display) {
     }
     /* Debounce: a state change needs kSettleSamples identical reads (~100 ms at
        LVGL's 30 ms period), which covers contact bounce and noisy release. */
-    if (touched == s_raw_pressed) {
-      s_stable = 0;
-    } else if (++s_stable >= kSettleSamples) {
-      s_stable = 0;
-      s_raw_pressed = touched;
+    if (updateDebounce(touched)) {
       if (touched) {
         s_press_events += 1;
         s_presses += 1;
@@ -720,6 +797,12 @@ void service() {
       finishCalibration(false);
     }
   }
+
+  /* Debug overlay is refreshed outside the LVGL read callback (object updates
+     from inside an indev read are not a safe place to touch the tree). */
+  if (s_debug) {
+    updateDebugOverlay(s_pressed, s_point_x, s_point_y);
+  }
 }
 
 bool handleCommand(char* line) {
@@ -764,11 +847,23 @@ bool handleCommand(char* line) {
     }
     return true;
   }
+  if (strcmp(cursor, "debug on") == 0) {
+    s_debug = true;
+    createDebugOverlay();
+    Serial.println("[TOUCH] debug overlay ON: marker at the logical point, RAW/LOGICAL text, UI event log");
+    return true;
+  }
+  if (strcmp(cursor, "debug off") == 0) {
+    s_debug = false;
+    destroyDebugOverlay();
+    Serial.println("[TOUCH] debug overlay OFF");
+    return true;
+  }
   if (strcmp(cursor, "selftest") == 0) {
     selfTest();
     return true;
   }
-  Serial.println("[TOUCH] cmd: touch status|raw|calibrate|calibration reset|verify|selftest");
+  Serial.println("[TOUCH] cmd: touch status|raw|calibrate|calibration reset|verify|selftest|debug on|off");
   return true;
 }
 
@@ -778,6 +873,19 @@ void resetCalibration() {
   s_prefs.end();
   s_calibrated = false;
   memset(&s_cal, 0, sizeof(s_cal));
+}
+
+bool debugEnabled() { return s_debug; }
+
+bool diagnosticRaw(uint16_t* x, uint16_t* y, uint16_t* z) { return readRaw(x, y, z); }
+
+void resetInput() {
+  if (s_indev != nullptr) {
+    lv_indev_reset(s_indev, nullptr);
+  }
+  s_pressed = false;
+  s_raw_pressed = false;
+  s_stable = 0;
 }
 
 Status status() {
@@ -871,6 +979,24 @@ bool selfTest() {
   const bool open_circuit = !(kRawMin <= 10 && 10 <= kRawMax);
   check("open-circuit raw values are rejected", open_circuit, "raw 10 outside 150..3950");
 
+  /* Debounce state machine: a single noisy sample must not fire, three stable
+     samples must fire once, and a held finger must not re-fire. */
+  s_raw_pressed = false;
+  s_stable = 0;
+  const bool d1 = updateDebounce(true);   // first sample: pending
+  const bool d2 = updateDebounce(false);  // blip back: no event
+  const bool d3 = updateDebounce(true);
+  const bool d4 = updateDebounce(true);
+  const bool d5 = updateDebounce(true);   // third consecutive: press
+  const bool d6 = updateDebounce(true);   // still held: no repeat
+  const bool d7 = updateDebounce(false);
+  const bool d8 = updateDebounce(false);
+  const bool d9 = updateDebounce(false);  // third released sample: release
+  snprintf(detail, sizeof(detail), "sequence=%d%d%d%d%d%d%d%d%d", d1, d2, d3, d4, d5, d6, d7, d8, d9);
+  check("debounce: one noisy sample does not fire", !d1 && !d2 && !d3 && !d4, detail);
+  check("debounce: three stable samples fire exactly once", d5 && !d6, detail);
+  check("debounce: release needs three samples too", !d7 && !d8 && d9, detail);
+  check("debounce: held finger does not re-fire a press", !d6, "");
   snprintf(detail, sizeof(detail), "version %u", static_cast<unsigned>(kCalibrationVersion));
   check("calibration structure is versioned", kCalibrationVersion >= 2, detail);
 

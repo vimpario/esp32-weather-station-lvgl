@@ -433,11 +433,165 @@ bool navHitTest() {
   return failed == 0;
 }
 
+// ------------------------------------------------- SPI bus ownership --------
+/* The display and the XPT2046 share SCK/MOSI/MISO and each has its own CS.
+ *
+ * BEFORE any of this runs, both CS pins are high-Z inputs (ESP32 reset state):
+ * GPIO33 (TOUCH_CS) floats for the whole sensor-init window before TFT_eSPI's
+ * init() sets it HIGH. A floating touch CS can select the XPT2046 while the
+ * display bus is being brought up, which is exactly the kind of boot-time
+ * contention that shows up as a garbled/colour-noise ILI9341 init. Claiming the
+ * bus explicitly, as the first thing after reset, removes that window.
+ *
+ * TFT_eSPI then owns the bus: it drives TFT_CS in every transaction and
+ * TOUCH_CS in its touch transactions (CS_H before T_CS_L, T_CS_H at the end),
+ * so the two chip selects can never be low at the same time. */
+void claimBus() {
+  /* ONLY the two chip selects: they are plain GPIOs. Re-configuring
+     SCK/MOSI/MISO with pinMode() detaches them from the SPI peripheral's IO mux
+     and breaks the bus (TFT_eSPI owns those pins in init()), so this function
+     must never touch them. */
+  pinMode(TFT_CS, OUTPUT);
+  digitalWrite(TFT_CS, HIGH);
+  pinMode(TOUCH_CS, OUTPUT);
+  digitalWrite(TOUCH_CS, HIGH);
+}
+
+/* Reports the live levels of both chip selects (diagnostics only). */
+bool busIdleCheck() {
+  return digitalRead(TFT_CS) == HIGH && digitalRead(TOUCH_CS) == HIGH;
+}
+
+// ------------------------------------------------------- SPI bus diagnostic --
+/* Verifies that the panel's GRAM accepts what we write. Used right after init:
+   a failed ILI9341 init leaves the GRAM undefined, which is what the random
+   colour noise looks like. One bounded retry of the documented init sequence is
+   justified; a boot loop or arbitrary delays would not be. */
+bool verifyPanelGram() {
+  s_tft.fillScreen(TFT_BLUE);
+  const uint16_t a = readPixelSafe(12, 12);
+  const uint16_t b = readPixelSafe(308, 228);
+  s_tft.fillScreen(TFT_BLACK);
+  return plausibleColor(a, TFT_BLUE) && plausibleColor(b, TFT_BLUE);
+}
+
+/* Stages from the iteration: colours, checkerboard, pixel grid and alternating
+   display/touch traffic. Every stage is read back from the glass. */
+bool spiDiagnostic() {
+  if (!s_attached) {
+    Serial.println("[SPIDIAG] panel not initialised");
+    return false;
+  }
+  int pass = 0;
+  int fail = 0;
+  auto check = [&](const char* name, bool ok, const char* detail) {
+    if (ok) {
+      pass += 1;
+    } else {
+      fail += 1;
+    }
+    Serial.printf("  [%s] %-22s %s\n", ok ? "OK" : "FAIL", name, detail);
+  };
+
+  char detail[160];
+  Serial.printf("[SPIDIAG] CS before: TFT_CS=%d TOUCH_CS=%d\n", digitalRead(TFT_CS),
+                digitalRead(TOUCH_CS));
+
+  struct ColorStep {
+    const char* name;
+    uint16_t color;
+  };
+  const ColorStep colors[] = {{"black", TFT_BLACK},   {"white", TFT_WHITE},
+                              {"red", TFT_RED},       {"green", TFT_GREEN},
+                              {"blue", TFT_BLUE},     {"magenta", TFT_MAGENTA}};
+  for (uint8_t i = 0; i < sizeof(colors) / sizeof(colors[0]); i += 1) {
+    s_tft.fillScreen(colors[i].color);
+    const uint16_t tl = readPixelSafe(8, 8);
+    const uint16_t tr = readPixelSafe(311, 8);
+    const uint16_t bl = readPixelSafe(8, 231);
+    const uint16_t br = readPixelSafe(311, 231);
+    snprintf(detail, sizeof(detail), "corners 0x%04X 0x%04X 0x%04X 0x%04X expect 0x%04X",
+             tl, tr, bl, br, colors[i].color);
+    check(colors[i].name,
+          plausibleColor(tl, colors[i].color) && plausibleColor(tr, colors[i].color) &&
+              plausibleColor(bl, colors[i].color) && plausibleColor(br, colors[i].color),
+          detail);
+  }
+
+  /* Checkerboard 8x8 blocks: adjacent blocks must differ, so a row/column/
+     address-window failure becomes visible. */
+  for (int y = 0; y < 240; y += 8) {
+    for (int x = 0; x < 320; x += 8) {
+      const bool white = (((x / 8) + (y / 8)) & 1) == 0;
+      s_tft.fillRect(x, y, 8, 8, white ? TFT_WHITE : TFT_BLACK);
+    }
+  }
+  const bool cb_a = plausibleColor(readPixelSafe(4, 4), TFT_WHITE);
+  const bool cb_b = plausibleColor(readPixelSafe(12, 4), TFT_BLACK);
+  const bool cb_c = plausibleColor(readPixelSafe(4, 12), TFT_BLACK);
+  const bool cb_d = plausibleColor(readPixelSafe(12, 12), TFT_WHITE);
+  snprintf(detail, sizeof(detail), "blocks (4,4)=%d (12,4)=%d (4,12)=%d (12,12)=%d", cb_a, cb_b,
+           cb_c, cb_d);
+  check("checkerboard", cb_a && cb_b && cb_c && cb_d, detail);
+
+  /* 1-pixel grid every 16 px plus the gaps between lines. */
+  s_tft.fillScreen(TFT_BLACK);
+  for (int x = 0; x < 320; x += 16) {
+    s_tft.fillRect(x, 0, 1, 240, TFT_WHITE);
+  }
+  for (int y = 0; y < 240; y += 16) {
+    s_tft.fillRect(0, y, 320, 1, TFT_WHITE);
+  }
+  const bool grid_line = plausibleColor(readPixelSafe(0, 0), TFT_WHITE) &&
+                         plausibleColor(readPixelSafe(160, 96), TFT_WHITE);
+  const bool grid_gap = plausibleColor(readPixelSafe(8, 8), TFT_BLACK);
+  snprintf(detail, sizeof(detail), "line=%d gap=%d", grid_line, grid_gap);
+  check("pixel grid", grid_line && grid_gap, detail);
+
+  /* Alternating traffic: draw a band, read it, do a touch read, read it again.
+     If the touch transaction were to disturb the bus/CS state, the band would
+     change or the readback would fail. */
+  s_tft.fillScreen(TFT_BLACK);
+  int alternation_ok = 0;
+  for (int round = 0; round < 10; round += 1) {
+    s_tft.fillRect(0, 100, 320, 40, TFT_RED);
+    const uint16_t before = readPixelSafe(160, 120);
+    uint16_t rx = 0;
+    uint16_t ry = 0;
+    uint16_t rz = 0;
+    if (s_touch_ready) {
+      touch_panel::diagnosticRaw(&rx, &ry, &rz);
+    }
+    const uint16_t after = readPixelSafe(160, 120);
+    if (plausibleColor(before, TFT_RED) && plausibleColor(after, TFT_RED)) {
+      alternation_ok += 1;
+    }
+    s_tft.fillRect(0, 100, 320, 40, TFT_BLACK);
+  }
+  snprintf(detail, sizeof(detail), "%d/10 bands intact around a touch read", alternation_ok);
+  check("tft <-> touch alternation", alternation_ok == 10, detail);
+
+  Serial.printf("[SPIDIAG] CS after: TFT_CS=%d TOUCH_CS=%d\n", digitalRead(TFT_CS),
+                digitalRead(TOUCH_CS));
+  Serial.printf("[SPIDIAG] %d passed, %d failed\n", pass, fail);
+
+  /* Restore the UI (the pattern test painted over the whole glass). */
+  s_tft.fillScreen(TFT_BLACK);
+  if (s_touch_ready && touch_panel::calibrationActive()) {
+    touch_panel::startCalibration();
+  } else if (s_main_screen != nullptr) {
+    lv_screen_load(s_main_screen);
+    lv_obj_invalidate(s_main_screen);
+    lv_refr_now(s_display);
+  }
+  return fail == 0;
+}
+
 // ------------------------------------------------------------- console -------
 void printHelp() {
   Serial.println("[PANEL] cmd: mode <numeric|horizontal|bars|gauges|history> | lang <ru|en> | "
                  "screen <lang|dashboard> | hist clear | probe | paint | orient | dump | verify | navtest | "
-                 "stats | touch <status|raw|calibrate|calibration reset|verify|selftest> | help");
+                 "stats | spidiag | touch <status|raw|calibrate|calibration reset|verify|selftest|debug on|off> | help");
 }
 
 void printStats() {
@@ -457,6 +611,9 @@ void handleCommand(char* line) {
   while (*cursor == ' ') { cursor += 1; }
   /* Touch diagnostics/calibration commands live in the touch module. */
   if (s_touch_ready && touch_panel::handleCommand(cursor)) {
+    /* `touch debug on|off` also enables the shared UI event log, so every
+       press/click on the nav and language buttons is printed. */
+    s_ui.debug_events = touch_panel::debugEnabled();
     return;
   }
   if (strcmp(cursor, "help") == 0) {
@@ -520,6 +677,8 @@ void handleCommand(char* line) {
     verifyAll();
   } else if (strcmp(cursor, "navtest") == 0) {
     navHitTest();
+  } else if (strcmp(cursor, "spidiag") == 0) {
+    spiDiagnostic();
   } else if (strcmp(cursor, "stats") == 0) {
     printStats();
   } else if (cursor[0] != '\0') {
@@ -535,8 +694,30 @@ bool begin() {
   s_panel_id = 0;
   s_confirmed = false;
 
+  /* Claim both chip selects before the first SPI clock edge (see prepareBus). */
+  prepareBus();
   s_tft.init();
+  /* Landscape FIRST: verifyPanelGram() samples 320x240 coordinates, which do not
+     exist in the ILI9341's default portrait rotation (width 240). */
   s_tft.setRotation(kRotation);
+  prepareBus();  /* chip selects idle again after init */
+
+  /* A failed/partial ILI9341 init leaves undefined GRAM, which is exactly what
+     the random colour noise looks like. Verify once; if the glass does not hold
+     what we wrote, repeat the documented init sequence exactly once (bounded, no
+     loop, no arbitrary delays). */
+  bool display_ok = verifyPanelGram();
+  if (!display_ok) {
+    Serial.println(
+        "[ERROR][DISPLAY] GRAM readback after init failed; repeating the documented init "
+        "sequence once");
+    s_tft.init();
+    s_tft.setRotation(kRotation);
+    prepareBus();
+    display_ok = verifyPanelGram();
+  }
+  Serial.printf("[DISPLAY] init + GRAM verification: %s\n", display_ok ? "PASS" : "FAIL");
+
   s_tft.fillScreen(TFT_BLACK);
 
   /* Two independent software proofs of a real controller:
@@ -609,6 +790,12 @@ bool begin() {
 bool attached() { return s_attached; }
 bool confirmed() { return s_confirmed; }
 TFT_eSPI& tft() { return s_tft; }
+
+void prepareBus() {
+  claimBus();
+  Serial.printf("[DISPLAY] SPI bus claimed: TFT_CS=%d TOUCH_CS=%d (both must read HIGH)\n",
+                digitalRead(TFT_CS), digitalRead(TOUCH_CS));
+}
 uint16_t panelId() { return s_panel_id; }
 void setMode(DisplayMode mode) {
   if (mode == s_mode) {
