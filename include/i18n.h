@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // =============================================================================
 // i18n.h — shared presentation-layer localization (RU / EN).
@@ -149,15 +149,15 @@ inline const Translation* catalog() {
       /* kChooseLanguage      */ {"Выберите язык", "Choose a language"},
       /* kLanguageRu          */ {"РУССКИЙ", "РУССКИЙ"},
       /* kLanguageEn          */ {"ENGLISH", "ENGLISH"},
-      /* kLanguageHint        */ {"Язык интерфейса можно выбрать заново при следующем запуске",
-                                  "The interface language is asked again on every start"},
+      /* kLanguageHint        */ {"Язык спрашивается при каждом запуске",
+                                  "The language is asked on every start"},
 
       /* kTabNumeric          */ {"ЧИСЛА", "NUMERIC"},
       /* kTabHorizontal       */ {"ГОРИЗОНТАЛЬНЫЕ", "HORIZONTAL"},
       /* kTabBars             */ {"СТОЛБЦЫ", "BARS"},
       /* kTabGauges           */ {"ШКАЛЫ", "GAUGES"},
       /* kTabHistory          */ {"ИСТОРИЯ", "HISTORY"},
-      /* kTabNumericShort     */ {"ЧИСЛА", "NUM"},
+      /* kTabNumericShort     */ {"ЧИСЛ", "NUM"},
       /* kTabHorizontalShort  */ {"ГОРИЗ", "HOR"},
       /* kTabBarsShort        */ {"СТОЛБ", "BARS"},
       /* kTabGaugesShort      */ {"ШКАЛЫ", "GAUGE"},

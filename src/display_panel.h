@@ -35,7 +35,14 @@
 #include "lvgl_ui.h"
 #include "weather_core.h"
 
+/* The TFT_eSPI instance owns the shared SPI bus and the CS switching; the touch
+ * module reads raw samples through it. */
+class TFT_eSPI;
+
 namespace display_panel {
+
+/* Shared bus owner (used by the XPT2046 touch layer). */
+TFT_eSPI& tft();
 
 /* Returns false only when the LVGL display cannot be created at all (out of
  * memory). The SPI write path is always enabled: if the module's readback does

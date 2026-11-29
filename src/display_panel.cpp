@@ -28,6 +28,7 @@
 #include "display_backend.h"
 #include "i18n.h"
 #include "lvgl_ui.h"
+#include "touch_panel.h"
 #include "weather_core.h"
 
 #ifndef UI_DEFAULT_LOCALE
@@ -56,6 +57,8 @@ alignas(4) lv_color_t s_draw_buf[kWidth * kBufferLines];
 lv_display_t* s_display = nullptr;
 
 bool s_attached = false;   /* LVGL display exists, frames are pushed over SPI */
+bool s_touch_ready = false; /* LVGL pointer indev registered */
+lv_obj_t* s_main_screen = nullptr; /* the UI screen (not the calibration screen) */
 bool s_confirmed = false;  /* the SPI read path proved a controller is there */
 const char* s_error = "";
 uint16_t s_panel_id = 0;
@@ -264,6 +267,16 @@ bool verifyAll() {
     Serial.println("[PANEL] verify: panel not attached");
     return false;
   }
+  if (s_counters.frames == 0) {
+    Serial.println(
+        "[PANEL] verify: no dashboard frame yet (calibrate the touch panel and choose a language "
+        "first)");
+    return false;
+  }
+  /* Verify operates on the UI screen, not on the calibration overlay. */
+  if (s_main_screen != nullptr) {
+    lv_screen_load(s_main_screen);
+  }
   const bool saved_animations = s_ui.animations;
   s_ui.animations = false;  /* deterministic pictures, no mid-animation samples */
   s_dashboard = true;
@@ -353,10 +366,78 @@ bool verifyAll() {
   return ok;
 }
 
+// ------------------------------------------------------- touch hit testing ----
+/* Proves that the touch coordinates will land on the right widget: walks LVGL's
+ * own hit-test (the exact function the pointer indev uses) at the centre of every
+ * mode button and the language toggle, and reports which object is found. This is
+ * hardware-independent verification of the input wiring; the finger itself is the
+ * only remaining manual step. */
+bool navHitTest() {
+  if (!s_attached) {
+    Serial.println("[PANEL] navtest: panel not attached");
+    return false;
+  }
+  /* Hit testing needs the UI screen on the display (not the calibration overlay). */
+  if (s_main_screen != nullptr) {
+    lv_screen_load(s_main_screen);
+  }
+  s_dashboard = true;
+  s_mode_applied = false;
+  ws_ui::ui_apply_locale(s_ui, s_locale);
+  lv_refr_now(s_display);
+  lv_obj_update_layout(s_ui.root);
+
+  int passed = 0;
+  int failed = 0;
+  auto probe = [&](const char* name, lv_obj_t* expected) {
+    if (expected == nullptr) {
+      failed += 1;
+      Serial.printf("  [FAIL] %s: object missing\n", name);
+      return;
+    }
+    lv_area_t area;
+    lv_obj_get_coords(expected, &area);
+    lv_point_t point;
+    point.x = (area.x1 + area.x2) / 2;
+    point.y = (area.y1 + area.y2) / 2;
+    lv_obj_t* hit = lv_indev_search_obj(lv_screen_active(), &point);
+    /* A hit on a child of the button (its label) still routes the click to the
+       button via event bubbling; accept the button or any of its descendants. */
+    bool ok = (hit == expected);
+    for (lv_obj_t* p = hit; p != nullptr && !ok; p = lv_obj_get_parent(p)) {
+      ok = (p == expected);
+    }
+    if (ok) {
+      passed += 1;
+    } else {
+      failed += 1;
+    }
+    Serial.printf("  [%s] %-22s centre=(%d,%d) rect=%dx%d hit=%s\n", ok ? "OK" : "FAIL", name,
+                  static_cast<int>(point.x), static_cast<int>(point.y),
+                  static_cast<int>(area.x2 - area.x1 + 1),
+                  static_cast<int>(area.y2 - area.y1 + 1), ok ? "expected" : "OTHER");
+  };
+
+  for (uint8_t i = 0; i < kDisplayModeCount; i += 1) {
+    char label[32];
+    snprintf(label, sizeof(label), "mode %s", displayModeId(displayModeAt(i)));
+    probe(label, s_ui.nav_button[i]);
+  }
+  probe("language toggle", s_ui.nav_lang);
+  Serial.printf("[PANEL] navtest: %d passed, %d failed\n", passed, failed);
+  /* A pending calibration overlay was temporarily replaced: bring it back so the
+     physical user is not left on a dashboard they cannot yet control. */
+  if (s_touch_ready && touch_panel::calibrationActive()) {
+    touch_panel::startCalibration();
+  }
+  return failed == 0;
+}
+
 // ------------------------------------------------------------- console -------
 void printHelp() {
   Serial.println("[PANEL] cmd: mode <numeric|horizontal|bars|gauges|history> | lang <ru|en> | "
-                 "screen <lang|dashboard> | hist clear | probe | paint | orient | dump | verify | stats | help");
+                 "screen <lang|dashboard> | hist clear | probe | paint | orient | dump | verify | navtest | "
+                 "stats | touch <status|raw|calibrate|calibration reset|verify|selftest> | help");
 }
 
 void printStats() {
@@ -374,6 +455,10 @@ void printStats() {
 void handleCommand(char* line) {
   char* cursor = line;
   while (*cursor == ' ') { cursor += 1; }
+  /* Touch diagnostics/calibration commands live in the touch module. */
+  if (s_touch_ready && touch_panel::handleCommand(cursor)) {
+    return;
+  }
   if (strcmp(cursor, "help") == 0) {
     printHelp();
   } else if (strncmp(cursor, "mode ", 5) == 0) {
@@ -433,6 +518,8 @@ void handleCommand(char* line) {
     paintDiagnostic();
   } else if (strcmp(cursor, "verify") == 0) {
     verifyAll();
+  } else if (strcmp(cursor, "navtest") == 0) {
+    navHitTest();
   } else if (strcmp(cursor, "stats") == 0) {
     printStats();
   } else if (cursor[0] != '\0') {
@@ -488,6 +575,13 @@ bool begin() {
   lv_display_set_buffers(s_display, s_draw_buf, nullptr, sizeof(s_draw_buf),
                          LV_DISPLAY_RENDER_MODE_PARTIAL);
   lv_display_set_default(s_display);
+  /* The UI lives on this screen; the calibration screen is loaded on top of it
+     while no valid calibration exists, so diagnostics must load it explicitly. */
+  s_main_screen = lv_display_get_screen_active(s_display);
+
+  /* Touch input on the same display: XPT2046 through TFT_eSPI's bus-safe layer,
+     an LVGL pointer indev and affine calibration from NVS. */
+  s_touch_ready = touch_panel::begin(s_display);
 
   ws_ui::ui_build(s_ui, lv_display_get_screen_active(s_display), kGeometry320x240);
   ws_ui::ui_apply_text_locale(s_ui, s_locale);
@@ -500,11 +594,21 @@ bool begin() {
   s_attached = true;
   lv_obj_invalidate(lv_display_get_screen_active(s_display));
   lv_refr_now(s_display);
+
+  /* First run with a touch panel: the calibration UI takes over the glass. The
+     shared UI is already built underneath, so returning from calibration is just
+     a screen load. */
+  if (s_touch_ready && !touch_panel::calibrated()) {
+    if (touch_panel::startCalibration()) {
+      Serial.println("[DISPLAY] touch calibration required: follow the crosshairs");
+    }
+  }
   return true;
 }
 
 bool attached() { return s_attached; }
 bool confirmed() { return s_confirmed; }
+TFT_eSPI& tft() { return s_tft; }
 uint16_t panelId() { return s_panel_id; }
 void setMode(DisplayMode mode) {
   if (mode == s_mode) {
@@ -528,6 +632,11 @@ void setLocale(Locale locale) {
     return;
   }
   if (s_dashboard) {
+    /* Serial-driven locale changes must also bring the UI screen forward if the
+       calibration overlay is not the current one. */
+    if (s_main_screen != nullptr && (s_touch_ready ? !touch_panel::calibrationActive() : true)) {
+      lv_screen_load(s_main_screen);
+    }
     ws_ui::ui_apply_locale(s_ui, s_locale);
     lv_obj_invalidate(lv_display_get_screen_active(s_display));
   } else {
@@ -551,15 +660,29 @@ void service() {
   }
   lv_timer_handler();
 
-  if (!s_dashboard && now - s_language_screen_ms >= kLanguageScreenDwellMs) {
-    /* This module has no touch/button input, so after the selector has been
-       shown on the glass the panel continues with the configured locale
-       (UI_DEFAULT_LOCALE, overridable at runtime with `lang ru|en`). */
+  /* Touch: calibration state machine + return to the selector after it. */
+  if (s_touch_ready) {
+    touch_panel::service();
+    if (touch_panel::consumeCalibrationJustFinished()) {
+      s_dashboard = false;
+      s_mode_applied = false;
+      s_language_screen_ms = millis();
+      ws_ui::ui_apply_text_locale(s_ui, s_locale);
+      ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
+      lv_obj_invalidate(lv_display_get_screen_active(s_display));
+      Serial.println("[PANEL] calibrated -> language selector (tap RU or EN)");
+    }
+  }
+
+  if (!s_dashboard && !s_touch_ready && now - s_language_screen_ms >= kLanguageScreenDwellMs) {
+    /* Fallback ONLY when no touch input exists: without a finger there is no way
+       to choose a language, so the panel continues with UI_DEFAULT_LOCALE. With a
+       working touch panel the selector stays until the user taps RU or EN. */
     s_dashboard = true;
     s_mode_applied = false;
     ws_ui::ui_apply_locale(s_ui, s_locale);
     lv_obj_invalidate(lv_display_get_screen_active(s_display));
-    Serial.printf("[PANEL] language screen complete -> dashboard, locale=%s\n",
+    Serial.printf("[PANEL] no touch input: language selector auto-continues, locale=%s\n",
                   localeId(s_locale));
   }
 

@@ -365,6 +365,11 @@ struct Ui {
   lv_obj_t* nav = nullptr;
   lv_obj_t* nav_button[kDisplayModeCount] = {nullptr, nullptr, nullptr, nullptr, nullptr};
   lv_obj_t* nav_label[kDisplayModeCount] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+  /* Language toggle in the same strip: visible in every mode, tappable with a
+     finger (~34x30 px at 320x240) and clickable with the simulator mouse. It
+     shows the language you will switch TO. */
+  lv_obj_t* nav_lang = nullptr;
+  lv_obj_t* nav_lang_label = nullptr;
   /* Everything mode-dependent lives in one container so a mode switch can be
      animated (fade + small slide) without touching the header or the nav bar. */
   lv_obj_t* content = nullptr;
@@ -395,6 +400,7 @@ struct Ui {
   Locale locale = Locale::kNone;
   AppScreen screen = AppScreen::kLanguageSelection;
   lv_group_t* input_group = nullptr;
+  bool group_wired = false;  /* buttons already registered in input_group */
   /* Host hook: a *user* picked a language (button/keyboard), not the host API. */
   void (*on_locale_change)(void* user_data, Locale locale) = nullptr;
   void* on_locale_change_user = nullptr;
@@ -613,6 +619,30 @@ inline void set_value_text(Ui& ui, MetricWidgets& widgets, const MetricPresentat
   widgets.shown_scaled = target;
 }
 
+// Language toggle in the mode strip. Taps/clicks go through the ordinary LVGL
+// CLICKED event, exactly like the mode buttons and the language-selector
+// buttons: one code path for SDL mouse and for touch.
+//
+// The actual switch is DEFERRED with lv_async_call(): ui_apply_locale() rewires
+// the keyboard focus group and re-renders a whole screen, and doing that from
+// inside LVGL's own event dispatch corrupts the group state (it crashed the
+// simulator's real-mouse test). Deferral runs it from the next lv_timer_handler,
+// which is the normal UI update context on both targets.
+inline void ui_apply_locale(Ui& ui, Locale locale);  // defined below
+inline void nav_language_apply_async(void* user_data) {
+  Ui* ui = (Ui*)user_data;
+  if (ui == nullptr) { return; }
+  const Locale next = (ui->locale == Locale::kRu) ? Locale::kEn : Locale::kRu;
+  if (ui->debug_events) { printf("[UI][DEBUG] language toggle -> %s\n", localeId(next)); }
+  ui_apply_locale(*ui, next);
+  if (ui->on_locale_change != nullptr) { ui->on_locale_change(ui->on_locale_change_user, next); }
+}
+inline void nav_language_event_cb(lv_event_t* event) {
+  Ui* ui = (Ui*)lv_event_get_user_data(event);
+  if (ui == nullptr) { return; }
+  lv_async_call(nav_language_apply_async, ui);
+}
+
 // Nav button handler: switching from the UI is a user action, so the host hook
 // (the simulator's keyboard/CLI state) is notified after the switch.
 inline void nav_button_event_cb(lv_event_t* event) {
@@ -661,6 +691,7 @@ inline void language_button_event_cb(lv_event_t* event) {
 /* Screen switch: visibility of the two screens plus the keyboard focus group, so
    TAB/arrows never land on an invisible button. */
 inline void ui_set_screen(Ui& ui, AppScreen screen) {
+  const bool transition = (ui.screen != screen);
   ui.screen = screen;
   const bool dashboard = (screen == AppScreen::kDashboard);
   /* Layout-owned rectangles: the language panel is placed from the same
@@ -693,7 +724,12 @@ inline void ui_set_screen(Ui& ui, AppScreen screen) {
       lv_obj_add_flag(dashboard_objects[i], LV_OBJ_FLAG_HIDDEN);
     }
   }
-  if (ui.input_group != nullptr) {
+  /* Keyboard focus group: rewire ONLY on a real screen transition (or the first
+     time a group is attached). Re-adding buttons that are already members on every
+     locale change duplicates the group's object list and corrupts LVGL's indev
+     state — that is what crashed the real-mouse simulator test. */
+  if (ui.input_group != nullptr && (transition || !ui.group_wired)) {
+    ui.group_wired = true;
     for (uint8_t i = 0; i < kLocaleCount; i += 1) {
       if (ui.lang_button[i] == nullptr) { continue; }
       if (dashboard) {
@@ -708,6 +744,13 @@ inline void ui_set_screen(Ui& ui, AppScreen screen) {
         lv_group_add_obj(ui.input_group, ui.nav_button[i]);
       } else {
         lv_group_remove_obj(ui.nav_button[i]);
+      }
+    }
+    if (ui.nav_lang != nullptr) {
+      if (dashboard) {
+        lv_group_add_obj(ui.input_group, ui.nav_lang);
+      } else {
+        lv_group_remove_obj(ui.nav_lang);
       }
     }
     if (!dashboard && ui.lang_button[0] != nullptr) { lv_group_focus_obj(ui.lang_button[0]); }
@@ -760,8 +803,18 @@ inline void ui_apply_locale(Ui& ui, Locale locale) {
   }
   if (ui.info_title != nullptr) { lv_label_set_text(ui.info_title, tr(TextKey::kAppTitle, text_locale)); }
   if (ui.history_axis_to != nullptr) { lv_label_set_text(ui.history_axis_to, tr(TextKey::kNow, text_locale)); }
+  /* The toggle advertises the language it switches TO: "EN" while RU is active.
+     These are locale ids, not translated words, so both catalogs agree. */
+  if (ui.nav_lang_label != nullptr) {
+    lv_label_set_text(ui.nav_lang_label, (locale == Locale::kEn) ? "RU" : "EN");
+  }
 
-  if (locale != Locale::kNone) { ui_set_screen(ui, AppScreen::kDashboard); }
+  /* Only leave the selector when a real locale is known; re-applying the texts on
+     an already-visible dashboard must not re-run the whole screen setup (that
+     rewrites visibility and focus while the UI is live). */
+  if (locale != Locale::kNone && ui.screen != AppScreen::kDashboard) {
+    ui_set_screen(ui, AppScreen::kDashboard);
+  }
 }
 
 // Short display label for a metric card: full name when it fits the rectangle,
@@ -802,7 +855,7 @@ inline void ui_build(Ui& ui, lv_obj_t* parent, DisplayGeometry geometry) {
   lv_obj_align(ui.title, LV_ALIGN_LEFT_MID, 6, 0);
   ui.status = make_text(ui.header, font_small(), lv_color_hex(0x9FB2CC));
   lv_label_set_text(ui.status, "FRESH");
-  lv_obj_align(ui.status, LV_ALIGN_RIGHT_MID, -6, 0);
+  lv_obj_align(ui.status, LV_ALIGN_RIGHT_MID, -48, 0);
 
   /* ---- mode selector (mouse + keyboard) ---------------------------------- */
   ui.nav = lv_obj_create(ui.root);
@@ -814,6 +867,10 @@ inline void ui_build(Ui& ui, lv_obj_t* parent, DisplayGeometry geometry) {
     lv_obj_t* button = lv_button_create(ui.nav);
     lv_obj_set_user_data(button, (void*)(intptr_t)i);
     lv_obj_set_style_radius(button, 8, LV_PART_MAIN);
+    /* No horizontal padding: with the language toggle the five mode segments are
+       ~52 px wide, and the default theme padding would clip a 6-letter label. */
+    lv_obj_set_style_pad_left(button, 0, LV_PART_MAIN);
+    lv_obj_set_style_pad_right(button, 0, LV_PART_MAIN);
     lv_obj_set_style_shadow_width(button, 0, LV_PART_MAIN);
     lv_obj_set_style_border_width(button, 1, LV_PART_MAIN);
     /* Press/hover feedback is a style *transition*, i.e. LVGL animates the
@@ -828,11 +885,30 @@ inline void ui_build(Ui& ui, lv_obj_t* parent, DisplayGeometry geometry) {
     lv_obj_set_style_transition(button, &trans_fast(), LV_STATE_FOCUSED);
     lv_obj_set_style_text_font(button, font_small(), LV_PART_MAIN);
     ui.nav_label[i] = make_text(button, font_small(), lv_color_hex(0xDCE6F5));
+    /* Cyrillic capitals are wide: "ЧИСЛА" is a few pixels wider than a 58 px
+       segment at font 14. One pixel of negative letter space is enough to fit the
+       longest label without shrinking the font or clipping a glyph. */
+    lv_obj_set_style_text_letter_space(ui.nav_label[i], -1, LV_PART_MAIN);
     lv_label_set_text(ui.nav_label[i], displayModeShortId(displayModeAt(i)));
     lv_obj_center(ui.nav_label[i]);
     lv_obj_add_event_cb(button, nav_button_event_cb, LV_EVENT_CLICKED, &ui);
     ui.nav_button[i] = button;
   }
+
+  /* Compact language toggle at the right end of the strip (accented so it reads
+     as an action, not as a sixth mode). */
+  ui.nav_lang = lv_button_create(ui.header);
+  lv_obj_set_style_radius(ui.nav_lang, 6, LV_PART_MAIN);
+  lv_obj_set_style_shadow_width(ui.nav_lang, 0, LV_PART_MAIN);
+  lv_obj_set_style_border_width(ui.nav_lang, 1, LV_PART_MAIN);
+  lv_obj_set_style_border_color(ui.nav_lang, lv_color_hex(0x43D19E), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(ui.nav_lang, lv_color_hex(0x2FD3C0), LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(ui.nav_lang, 40, LV_PART_MAIN);
+  lv_obj_set_style_bg_opa(ui.nav_lang, 140, LV_STATE_PRESSED);
+  lv_obj_set_style_transition(ui.nav_lang, &trans_fast(), LV_STATE_PRESSED);
+  ui.nav_lang_label = make_text(ui.nav_lang, font_small(), lv_color_hex(0x9FF3DC));
+  lv_obj_center(ui.nav_lang_label);
+  lv_obj_add_event_cb(ui.nav_lang, nav_language_event_cb, LV_EVENT_CLICKED, &ui);
 
   /* ---- mode-dependent content (animated as one unit) --------------------- */
   ui.content = lv_obj_create(ui.root);
@@ -982,7 +1058,7 @@ inline void ui_set_mode(Ui& ui, DisplayMode mode) {
      to the rectangles, so an empty model is a valid input here. */
   place(ui.header, layout.header);
   lv_obj_align(ui.title, LV_ALIGN_LEFT_MID, 6, 0);
-  lv_obj_align(ui.status, LV_ALIGN_RIGHT_MID, -6, 0);
+  lv_obj_align(ui.status, LV_ALIGN_RIGHT_MID, -48, 0);
 
   /* Mode selector: the same rectangles on both targets come from the layout.
      The buttons are children of the nav container, so the coordinates are
@@ -1004,6 +1080,10 @@ inline void ui_set_mode(Ui& ui, DisplayMode mode) {
                                                         : lv_color_hex(0xDCE6F5),
                                 LV_PART_MAIN);
     lv_obj_set_style_text_font(ui.nav_label[i], font_small(), LV_PART_MAIN);
+  }
+  /* Language toggle: same strip, placed from the shared layout. */
+  if (ui.nav_lang != nullptr) {
+    place_in(ui.nav_lang, layout.header_lang, layout.header);
   }
 
   const bool history = (mode == DisplayMode::kHistory);

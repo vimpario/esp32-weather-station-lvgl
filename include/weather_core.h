@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // ===========================================================================
 // weather_core.h — SHARED display-agnostic core.
@@ -448,6 +448,8 @@ struct DisplayLayout {
      the LVGL UI can render it once and the panel/PC geometry never diverges. */
   LayoutRect nav;
   LayoutRect nav_button[kDisplayModeCount];
+  /* Compact language toggle (RU/EN) in the header, reachable from every mode. */
+  LayoutRect header_lang;
   MetricLayout metrics[3];
   uint8_t metric_count;
   // History mode (shared by the LVGL panel and any future renderer): one panel,
@@ -536,14 +538,24 @@ inline DisplayLayout computeLayout(DisplayMode mode, const PresentationModel& mo
   }
   layout.nav = makeRect(content_x, nav_y, content_w, nav_h);
   {
-    /* Equal segments: the last one absorbs the rounding remainder so the strip
-       always ends exactly at the content's right edge. */
+    /* Equal mode segments: the five short labels all fit at font 14 (the Russian
+       forms are deliberately abbreviated to five glyphs, like "ГОРИЗ"/"ИСТОР").
+       The last segment absorbs the rounding remainder so the strip ends exactly at
+       the content's right edge. */
     const int segment = content_w / (int)kDisplayModeCount;
     for (uint8_t i = 0; i < kDisplayModeCount; ++i) {
       const int x = content_x + (int)i * segment;
       const int w = (i + 1 == kDisplayModeCount) ? (content_x + content_w - x) : (segment - gutter / 2);
       layout.nav_button[i] = makeRect(x, nav_y, w, nav_h);
     }
+  }
+  {
+    /* Language toggle in the header, right of the status badge: 34x20 px is a
+       comfortable finger target and it is visible in every mode. */
+    const int lang_w = 34;
+    const int lang_h = header_h - 6;
+    layout.header_lang = makeRect(content_x + content_w - lang_w - 4, margin + 3, lang_w,
+                                  lang_h > 0 ? lang_h : header_h);
   }
   layout.history_panel = makeRect(content_x, content_y, content_w, content_h);
   {
@@ -703,7 +715,7 @@ inline bool layoutFitsScreen(const DisplayLayout& layout) {
       layout.header,
       layout.nav,
       layout.nav_button[0], layout.nav_button[1], layout.nav_button[2],
-      layout.nav_button[3], layout.nav_button[4],
+      layout.nav_button[3], layout.nav_button[4], layout.header_lang,
       layout.metrics[0].card,  layout.metrics[0].icon,  layout.metrics[0].label,
       layout.metrics[0].value, layout.metrics[0].unit,  layout.metrics[0].state,
       layout.metrics[0].track, layout.metrics[0].gauge, layout.metrics[1].card,
