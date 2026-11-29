@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 // =============================================================================
 // display_panel.h — ILI9341 panel backend (DISPLAY_BACKEND=1 only).
@@ -109,6 +109,10 @@ bool pixelProbe(char* report, size_t report_size);
 
 /* Grid readback of the glass, "(x,y)=0xRRRR ...", for the `dump` command. */
 void dumpPixels(char* report, size_t report_size);
+
+/* One [WEATHER]/[PRESENTATION]/[LVGL] block every 5 s while `touch debug on`.
+ * Temporary diagnostics for the live-data path; silent otherwise. */
+void dataDiagnostics(const WeatherModel& weather, const PresentationModel& model);
 
 }  // namespace display_panel
 

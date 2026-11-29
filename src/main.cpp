@@ -1553,8 +1553,10 @@ void displayService() {
       return;
     }
     g_display_last_ms = now;
-    const PresentationModel model = buildPresentationModel(weatherModel());
+    const WeatherModel weather = weatherModel();
+    const PresentationModel model = buildPresentationModel(weather);
     display_panel::renderFrame(model, g_display_mode, buildDisplayStatus(model));
+    display_panel::dataDiagnostics(weather, model);
     logDisplayFrame(g_display_mode, model);
     return;
   }

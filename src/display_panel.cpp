@@ -59,6 +59,7 @@ lv_display_t* s_display = nullptr;
 bool s_attached = false;   /* LVGL display exists, frames are pushed over SPI */
 bool s_touch_ready = false; /* LVGL pointer indev registered */
 lv_obj_t* s_main_screen = nullptr; /* the UI screen (not the calibration screen) */
+uint32_t s_last_data_diag_ms = 0; /* [WEATHER]/[PRESENTATION]/[LVGL] throttle */
 bool s_confirmed = false;  /* the SPI read path proved a controller is there */
 const char* s_error = "";
 uint16_t s_panel_id = 0;
@@ -446,6 +447,20 @@ bool navHitTest() {
  * TFT_eSPI then owns the bus: it drives TFT_CS in every transaction and
  * TOUCH_CS in its touch transactions (CS_H before T_CS_L, T_CS_H at the end),
  * so the two chip selects can never be low at the same time. */
+/* The shared UI changes screens/locales/modes itself (language buttons, header
+ * toggle, nav buttons). These hooks keep the panel's own state in sync so the
+ * data path is never gated on a stale flag. */
+void onUiLocale(void*, Locale locale) {
+  if (locale != Locale::kNone) {
+    s_locale = locale;
+    s_dashboard = true;
+  }
+}
+
+void onUiMode(void*, DisplayMode mode) {
+  s_mode = mode;
+  s_mode_applied = true;
+}
 void claimBus() {
   /* ONLY the two chip selects: they are plain GPIOs. Re-configuring
      SCK/MOSI/MISO with pinMode() detaches them from the SPI peripheral's IO mux
@@ -765,6 +780,12 @@ bool begin() {
   s_touch_ready = touch_panel::begin(s_display);
 
   ws_ui::ui_build(s_ui, lv_display_get_screen_active(s_display), kGeometry320x240);
+  /* Keep the panel state in sync when the shared UI changes locale or mode from a
+     touch (or from the host): the data path must never be gated on stale flags. */
+  s_ui.on_locale_change = onUiLocale;
+  s_ui.on_locale_change_user = nullptr;
+  s_ui.on_mode_change = onUiMode;
+  s_ui.on_mode_change_user = nullptr;
   ws_ui::ui_apply_text_locale(s_ui, s_locale);
   ws_ui::ui_set_screen(s_ui, AppScreen::kLanguageSelection);
 
@@ -894,11 +915,31 @@ void renderFrame(const PresentationModel& model, DisplayMode mode,
   sampleHistory(model);
   s_last_model = model;
   s_last_status = status;
-  if (!s_dashboard) {
-    return;  /* the locale selector is a static screen */
+
+  /* The shared UI is the SOURCE OF TRUTH for the screen state. The language
+     buttons, the header toggle and the serial `screen`/`lang` commands all change
+     ui.screen / ui.locale directly. Deriving the panel state from it is what makes
+     a touch-driven language choice start the data flow — with a stale local flag,
+     renderFrame returned before ever updating the value labels, which is exactly
+     why the panel showed icons and empty value areas after calibration. */
+  const bool ui_dashboard =
+      (s_ui.screen == AppScreen::kDashboard && s_ui.locale != Locale::kNone);
+  if (ui_dashboard != s_dashboard) {
+    s_dashboard = ui_dashboard;
+    s_mode_applied = false; /* re-place the content on the next frame */
+    Serial.printf("[PANEL] screen=%s (locale=%s)\n",
+                  s_dashboard ? "dashboard" : "language-selection", localeId(s_locale));
   }
-  if (!s_mode_applied || mode != s_mode) {
-    s_mode = mode;
+  if (!s_dashboard) {
+    return; /* the locale selector is a static screen */
+  }
+
+  /* A mode picked with a finger must win over the host's stored mode (the nav
+     buttons already applied it through ui_set_mode + the on_mode_change hook). */
+  (void)mode;
+  const DisplayMode effective = s_ui.mode;
+  if (!s_mode_applied || effective != s_mode) {
+    s_mode = effective;
     ws_ui::ui_set_mode(s_ui, s_mode);
     s_mode_applied = true;
   }
@@ -910,6 +951,41 @@ void renderFrame(const PresentationModel& model, DisplayMode mode,
   s_counters.frames += 1;
   s_counters.window_frames += 1;
   s_counters.heap_free = ESP.getFreeHeap();
+}
+
+void dataDiagnostics(const WeatherModel& weather, const PresentationModel& model) {
+  if (!s_ui.debug_events) {
+    return; /* opt-in via `touch debug on`, never a permanent log stream */
+  }
+  const uint32_t now = millis();
+  if (now - s_last_data_diag_ms < 5000) {
+    return; /* at most one block per 5 s */
+  }
+  s_last_data_diag_ms = now;
+  Serial.printf(
+      "[WEATHER] model: temp=%.2f(%s,valid=%d,age=%u) hum=%.1f(%s,valid=%d,age=%u) "
+      "press=%.2f(%s,valid=%d,age=%u)\n",
+      static_cast<double>(weather.temperature_c.value), weather.temperature_c.source,
+      weather.temperature_c.valid, static_cast<unsigned>(weather.temperature_c.age_ms),
+      static_cast<double>(weather.humidity_pct.value), weather.humidity_pct.source,
+      weather.humidity_pct.valid, static_cast<unsigned>(weather.humidity_pct.age_ms),
+      static_cast<double>(weather.pressure_hpa.value), weather.pressure_hpa.source,
+      weather.pressure_hpa.valid, static_cast<unsigned>(weather.pressure_hpa.age_ms));
+  Serial.printf(
+      "[PRESENTATION] temp=%.2f role=%s state=%d has_value=%d | hum=%.2f role=%s state=%d | "
+      "press=%.2f role=%s state=%d\n",
+      static_cast<double>(model.temperature.value),
+      model.temperature.role != nullptr ? model.temperature.role : "-",
+      static_cast<int>(model.temperature.state), static_cast<int>(model.temperature.has_value),
+      static_cast<double>(model.humidity.value),
+      model.humidity.role != nullptr ? model.humidity.role : "-",
+      static_cast<int>(model.humidity.state), static_cast<double>(model.pressure.value),
+      model.pressure.role != nullptr ? model.pressure.role : "-",
+      static_cast<int>(model.pressure.state));
+  Serial.printf("[LVGL] labels updated: temp=\"%s %s\" hum=\"%s %s\" press=\"%s %s\"\n",
+                lv_label_get_text(s_ui.metrics[0].value), lv_label_get_text(s_ui.metrics[0].unit),
+                lv_label_get_text(s_ui.metrics[1].value), lv_label_get_text(s_ui.metrics[1].unit),
+                lv_label_get_text(s_ui.metrics[2].value), lv_label_get_text(s_ui.metrics[2].unit));
 }
 
 void pollSerial() {
