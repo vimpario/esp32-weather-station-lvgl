@@ -115,6 +115,15 @@ lv_obj_t* s_dot[kCalibrationPoints] = {nullptr, nullptr, nullptr, nullptr, nullp
 
 /* Debug overlay (top layer): marker at the last logical point + raw/logical text. */
 bool s_debug = false;
+
+/* Bus diagnostics (iteration 11.2): the user can prove whether the physical
+ * touch wires disturb the display WITHOUT any software touch traffic.
+ *   kOff     - not a single touch SPI packet is sent.
+ *   kIdle    - identical on the bus, kept as an explicit "wires connected,
+ *              driver idle" mode for the wire-by-wire experiment.
+ *   kActive  - normal polling through TFT_eSPI. */
+enum class DiagMode : uint8_t { kOff = 0, kIdle, kActive };
+DiagMode s_diag_mode = DiagMode::kActive;
 lv_obj_t* s_debug_root = nullptr;
 lv_obj_t* s_debug_marker = nullptr;
 lv_obj_t* s_debug_text = nullptr;
@@ -260,7 +269,8 @@ bool irqLow() {
 }
 
 bool readRaw(uint16_t* x, uint16_t* y, uint16_t* z) {
-  if (s_tft == nullptr) {
+  if (s_tft == nullptr || s_diag_mode != DiagMode::kActive) {
+    /* Diagnostics: OFF/IDLE send no SPI at all (TOUCH_CS stays HIGH). */
     return false;
   }
   uint16_t sx[5];
@@ -483,6 +493,42 @@ void finishCalibration(bool ok) {
   resetInput();
 }
 
+// ------------------------------------------------------- cycle diagnostic ---
+/* One complete bus cycle with chip-select logging:
+     TFT draw -> TFT readback -> TOUCH read -> TOUCH_CS HIGH -> TFT readback
+   The band must survive the touch transaction bit-for-bit. */
+void cycleDiagnostic() {
+  if (s_tft == nullptr) {
+    Serial.println("[TOUCH] cycle: no TFT instance");
+    return;
+  }
+  auto logStep = [](const char* step) {
+    Serial.printf("[TOUCH] cycle: %-20s TFT_CS=%d TOUCH_CS=%d\n", step, digitalRead(TFT_CS),
+                  digitalRead(TOUCH_CS));
+  };
+  logStep("idle");
+  s_tft->fillRect(0, 100, 320, 40, TFT_RED);
+  logStep("after TFT draw");
+  const uint16_t before = s_tft->readPixel(160, 120);
+  logStep("after pixel read");
+  uint16_t rx = 0;
+  uint16_t ry = 0;
+  uint16_t rz = 0;
+  const bool touched = readRaw(&rx, &ry, &rz);
+  logStep("after TOUCH read");
+  const uint16_t after = s_tft->readPixel(160, 120);
+  logStep("after TFT re-read");
+  s_tft->fillRect(0, 100, 320, 40, TFT_BLACK);
+  const char* mode = (s_diag_mode == DiagMode::kOff) ? "OFF"
+                     : (s_diag_mode == DiagMode::kIdle) ? "CONNECTED_IDLE" : "ACTIVE";
+  const bool ok = (before == after) && ((before & 0xF800u) == 0xF800u);
+  Serial.printf(
+      "[TOUCH] cycle: diag=%s touch=%s raw=(%u,%u) z=%u band=0x%04X/0x%04X TFT_SPI=%u kHz "
+      "TOUCH_SPI=%u kHz -> %s\n",
+      mode, touched ? "yes" : "no", rx, ry, rz, before, after,
+      static_cast<unsigned>(SPI_FREQUENCY / 1000), static_cast<unsigned>(SPI_TOUCH_FREQUENCY / 1000),
+      ok ? "PASS" : "FAIL");
+}
 // ---------------------------------------------------------- debug overlay ---
 /* Top-layer overlay for the physical calibration: a marker at the last logical
    point plus one text line (RAW / LOGICAL / STATE). It is created ONLY by
@@ -625,7 +671,13 @@ bool begin(lv_display_t* display) {
       if (touched) {
         s_press_events += 1;
         s_presses += 1;
-        Serial.printf("[TOUCH] press raw=(%u,%u) z=%u\n", s_raw_x, s_raw_y, s_raw_z);
+        int16_t lx = 0;
+        int16_t ly = 0;
+        if (s_calibrated) {
+          mapRaw(s_cal, s_raw_x, s_raw_y, &lx, &ly);
+        }
+        Serial.printf("[TOUCH] press raw=(%u,%u) z=%u -> logical=(%d,%d)%s\n", s_raw_x, s_raw_y,
+                      s_raw_z, lx, ly, s_calibrated ? "" : " (uncalibrated)");
       } else {
         Serial.println("[TOUCH] release");
       }
@@ -847,6 +899,37 @@ bool handleCommand(char* line) {
     }
     return true;
   }
+  if (strcmp(cursor, "off") == 0) {
+    s_diag_mode = DiagMode::kOff;
+    resetInput();
+    Serial.println(
+        "[TOUCH] diag=OFF: no touch SPI traffic at all, TOUCH_CS stays HIGH. The display must be "
+        "clean; now run `spidiag`.");
+    return true;
+  }
+  if (strcmp(cursor, "idle") == 0) {
+    s_diag_mode = DiagMode::kIdle;
+    resetInput();
+    Serial.println(
+        "[TOUCH] diag=CONNECTED_IDLE: wires connected, driver sends no SPI, TOUCH_CS stays HIGH.");
+    return true;
+  }
+  if (strcmp(cursor, "active") == 0) {
+    s_diag_mode = DiagMode::kActive;
+    Serial.println("[TOUCH] diag=ACTIVE: polling through TFT_eSPI native touch again.");
+    return true;
+  }
+  if (strcmp(cursor, "mode") == 0) {
+    const char* name = (s_diag_mode == DiagMode::kOff) ? "OFF"
+                       : (s_diag_mode == DiagMode::kIdle) ? "CONNECTED_IDLE" : "ACTIVE";
+    Serial.printf("[TOUCH] diag=%s TFT_CS=%d TOUCH_CS=%d\n", name, digitalRead(TFT_CS),
+                  digitalRead(TOUCH_CS));
+    return true;
+  }
+  if (strcmp(cursor, "cycle") == 0) {
+    cycleDiagnostic();
+    return true;
+  }
   if (strcmp(cursor, "debug on") == 0) {
     s_debug = true;
     createDebugOverlay();
@@ -863,7 +946,7 @@ bool handleCommand(char* line) {
     selfTest();
     return true;
   }
-  Serial.println("[TOUCH] cmd: touch status|raw|calibrate|calibration reset|verify|selftest|debug on|off");
+  Serial.println("[TOUCH] cmd: touch status|raw|calibrate|calibration reset|verify|selftest|debug on|off|off|idle|active|mode|cycle");
   return true;
 }
 

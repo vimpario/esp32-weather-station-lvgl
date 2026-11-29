@@ -526,6 +526,9 @@ void displayBegin() {
       "[DISPLAY] ILI9341 pins: SCLK=%d MOSI=%d MISO=%d CS=%d DC=%d RST=%d (panel %dx%d "
       "portrait, rotation 1 -> 320x240 landscape)\n",
       TFT_SCLK, TFT_MOSI, TFT_MISO, TFT_CS, TFT_DC, TFT_RST, TFT_WIDTH, TFT_HEIGHT);
+  Serial.printf("[DISPLAY] SPI clocks: TFT=%u kHz, TOUCH=%u kHz (compile-time in TFT_eSPI)\n",
+                static_cast<unsigned>(SPI_FREQUENCY / 1000),
+                static_cast<unsigned>(SPI_TOUCH_FREQUENCY / 1000));
   g_display_panel_attached = display_panel::begin();
   if (g_display_panel_attached) {
     Serial.printf("[DISPLAY] panel readback: %s (panel_id=0x%04X)\n",
